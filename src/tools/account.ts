@@ -181,8 +181,9 @@ export const accountTools: ToolDef[] = [
     toolset: "account",
     title: "Everything claimable",
     description:
-      "Everything the wallet can claim right now, in one read: holder rewards, prediction-market winnings, vested " +
-      "tokens, vault rewards and loan leftovers, with a total per asset. Each item names the tool that claims it.",
+      "Everything the wallet can claim right now, in one read: holder rewards, prediction-market winnings, money still " +
+      "locked in its buy offers (waiting bids, also after a market's result), vested tokens, vault rewards and loan " +
+      "leftovers, with a total per asset. Each item names the tool that claims it.",
     input: { wallet: p.wallet() },
     run: async ({ wallet }, ctx) => {
       const client = await ctx.client();
@@ -209,6 +210,20 @@ export const accountTools: ToolDef[] = [
                 sellsFor: m.pairPayout,
                 slicesRecommended: m.quote?.recommendedSlices,
                 fitsInOneTransaction: m.quote?.fitsInOneTx,
+              })),
+            }
+          : [],
+        offerRefunds: c.offerRefunds.length
+          ? {
+              claimWith: "cancel_offer (market, offer_id = id; add against: true for an offer against outcomes), or cancel_offer with all: true for every one",
+              note: "Nothing refunds an open offer at a market's result: cancelling it returns what it still holds.",
+              items: c.offerRefunds.map((o) => ({
+                market: o.market,
+                kind: o.kind === "buyOffer" ? "buy offer" : "offer against outcomes",
+                id: o.id,
+                outcomes: o.outcomes,
+                stillTakingSales: o.active,
+                refund: o.refund,
               })),
             }
           : [],

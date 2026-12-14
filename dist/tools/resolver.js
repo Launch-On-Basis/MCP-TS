@@ -38,8 +38,8 @@ const RULE_TEXT = {
     "Already vetoed": "already vetoed",
     "Veto window not started yet": "the veto window hasn't opened",
     "Party to the dispute cannot veto": "the proposer and the disputer can't veto",
-    "Cant veto propose dispute outcome": "the veto must name a result different from the dispute",
-    "Cannot veto back to the proposal": "the veto must name a result different from the proposal",
+    "Cannot veto to the vote winner": "a veto can't name the result that won the vote",
+    "Veto needs a third result": "the vote has no winner (too few votes or a tie), so a veto must name a third result: neither the proposal nor the dispute's",
     notInDispute: "not disputed",
     inVeto: "a veto was filed, so BASIS settles it",
     "Rules: not qualified": "this wallet doesn't meet the proposal rule on this market (it can still dispute or veto)",
@@ -143,7 +143,7 @@ async function factsOf(client, pm) {
         pc.readContract({ address: pm.host, abi: basis_sdk_1.TrancheMarketAbi, functionName: "getMarketData", args: [pm.market] }).catch(() => null),
         pc.readContract({ address: pm.host, abi: basis_sdk_1.TrancheMarketAbi, functionName: "getTrancheBP", args: [pm.market] }).catch(() => null),
     ]);
-    return { ...pm, question: md ? md.marketName : null, names, split };
+    return { ...pm, question: md ? md.marketName : null, endTime: md ? Number(md.endTime) : null, names, split };
 }
 function filed(d, names, fmt) {
     if (!d)
@@ -343,13 +343,49 @@ function refuse(action, x, when) {
 function sameKey(k, key) {
     return !!k && k.key.toLowerCase() === key.toLowerCase();
 }
+function clockOf(s, f) {
+    return {
+        now: s.now,
+        endTime: f.endTime ?? 0,
+        eventEnd: s.eventEnd,
+        closes: s.optionCloses,
+        houseWindow: s.constants.HOUSE_WINDOW,
+    };
+}
+function resultsFrom(c, picks) {
+    if (c.endTime === 0)
+        return 0;
+    if (c.eventEnd !== 0)
+        return c.eventEnd;
+    if (picks === null)
+        return c.closes.reduce((m, x) => (x > 0 && x < m ? x : m), c.endTime);
+    if (picks.length === 0)
+        return c.endTime;
+    return picks.reduce((m, p) => Math.max(m, c.closes[p] || c.endTime), 0) || c.endTime;
+}
+function proposeOpens(c, picks) {
+    if (c.endTime === 0)
+        return 0;
+    const from = resultsFrom(c, picks);
+    if (from < c.endTime && c.now + 1 < c.endTime)
+        return from;
+    return Math.max(from, c.endTime) + c.houseWindow;
+}
+function houseText(c) {
+    const w = c.houseWindow === 3600 ? "hour" : dur(c.houseWindow);
+    return `once predictions close, the first ${w} after the result time is for BASIS to propose; then anyone can, the creator included`;
+}
+const BASIS_EARLY = "BASIS can also propose earlier, when the result is known early (a proposal closes predictions).";
+function voteHasWinner(s) {
+    return s.tally.totalVotes >= s.constants.MIN_QUORUM && !s.tally.tie;
+}
 async function planBonded(client, market, args, action) {
     const me = client.account;
     if (!me)
         throw new basis_sdk_1.WalletRequiredError();
     const pm = await publicMarket(client, market);
     const [f, s] = await Promise.all([factsOf(client, pm), client.resolver.getStatus(pm.market, me)]);
-    const pick = readResult(f, args, action === "dispute");
+    const pick = readResult(f, args, action !== "propose");
     if (pick !== "early")
         await checkOnChain(client, f, pick, args.outcome !== undefined ? "outcome" : "ranking");
     const u = s.user;
@@ -358,11 +394,24 @@ async function planBonded(client, market, args, action) {
     const d = s.deadlines;
     const t = (ts) => at(ts, s.now);
     const key = pick === "early" ? basis_sdk_1.KEY_EARLY : (0, basis_sdk_1.rankingKey)(pick.ranking, pick.tieMask);
+    const clk = clockOf(s, f);
     let bond;
     if (action === "propose") {
-        const invalid = pick !== "early" && pick.ranking.length === 0;
-        const when = d.proposeFromCreator ? `${t(d.proposeFromCreator)} for the creator, ${t(d.proposeFromOthers)} for everyone else` : undefined;
-        refuse(action, invalid ? u.actions.proposeInvalid : u.actions.propose, when);
+        const ranked = rankedOnly(pick);
+        const invalid = ranked.ranking.length === 0;
+        const x = invalid ? u.actions.proposeInvalid : u.actions.propose;
+        if (f.endTime === null) {
+            refuse(action, x, t(d.proposeFrom.public));
+        }
+        else {
+            const opens = proposeOpens(clk, ranked.ranking);
+            if (clk.endTime !== 0 && !u.isTrustedProposer && clk.now < opens) {
+                const house = opens > resultsFrom(clk, ranked.ranking);
+                throw new basis_sdk_1.ValidationError("propose", `Can't propose ${invalid ? "INVALID" : "this result"} yet: it opens ${t(opens)}${house ? ` (${houseText(clk)})` : ""}. Nothing was sent.`);
+            }
+            if (x.reason !== "Too early to propose")
+                refuse(action, x);
+        }
         bond = s.requiredBond;
     }
     else if (action === "dispute") {
@@ -374,8 +423,13 @@ async function planBonded(client, market, args, action) {
     }
     else {
         refuse(action, u.actions.veto, t(d.vetoFrom));
-        if (sameKey(s.dispute?.originalKey, key) || sameKey(s.dispute?.disputedKey, key)) {
-            throw new basis_sdk_1.ValidationError("veto", "A veto must name a result different from both the proposal and the dispute (see get_market_proposal). Nothing was sent.");
+        if (voteHasWinner(s)) {
+            if (sameKey(s.tally.leader, key)) {
+                throw new basis_sdk_1.ValidationError("veto", `A veto can't name the result that won the vote (${keyText(s.tally.leader, f.names) ?? "the leader"}): name another one. Nothing was sent.`);
+            }
+        }
+        else if (sameKey(s.dispute?.originalKey, key) || sameKey(s.dispute?.disputedKey, key)) {
+            throw new basis_sdk_1.ValidationError("veto", "The vote has no winner (too few votes, or a tie), so a veto must name a third result: neither the proposal nor the dispute's result (see get_market_proposal). Nothing was sent.");
         }
         bond = s.vetoBond;
     }
@@ -401,10 +455,12 @@ const BOND_LOST_PROPOSE = "If the market settles on anything else (another resul
     "happened), the whole bond is lost; part of it can go to the disputer.";
 const BOND_BACK_DISPUTE = "If the market settles on your result, you get the bond back plus part of the proposer's bond.";
 const BOND_LOST_DISPUTE = "If the market settles on anything else (the proposal, another result after a veto), or EARLY wins, the whole bond is lost.";
-const BOND_BACK_EARLY = "If EARLY wins, you get the bond back plus half the proposer's: the proposal is wiped, predictions reopen and the " +
-    "next proposal bond doubles (the market isn't settled).";
+const BOND_BACK_EARLY = "If EARLY wins, you get the bond back plus half the proposer's: the proposal is wiped, predictions reopen on the " +
+    "outcomes whose close hasn't passed, and the next proposal bond doubles (the market isn't settled).";
 const BOND_LOST_EARLY = "If the vote backs a result instead, or a veto wins, the whole bond is lost.";
-const BOND_BACK_VETO = "BASIS then settles the market itself. If it settles on your result, you get the bond back plus a share of the proposer's and the disputer's bonds.";
+const BOND_BACK_VETO = "BASIS then settles the market itself. If it settles on your result, you get the bond back: when your result is the " +
+    "proposal's or the dispute's, plus a quarter of the losing bond (that side gets its bond back plus half); for any " +
+    "other result, plus a quarter of the losing bonds.";
 const BOND_LOST_VETO = "If BASIS settles on any other result, the whole bond is lost.";
 function bondedPreview(action, plan) {
     const { f, pick, s, bond, holds, b } = plan;
@@ -428,7 +484,7 @@ function bondedPreview(action, plan) {
             placesPaid,
             ...money,
             times: { ifSentNow: { disputeWindowCloses: fromNow(c.PROPOSAL_PERIOD) }, note: sentNowNote },
-            whileLive: "Predictions on this market pause while the proposal is live.",
+            whileLive: "Predictions on this market close while the proposal is live (a winning EARLY dispute reopens them).",
             bondBack: BOND_BACK_PROPOSE,
             bondLost: BOND_LOST_PROPOSE,
             message: NOT_SENT,
@@ -464,6 +520,8 @@ function bondedPreview(action, plan) {
         proposal: on.proposal,
         dispute: on.dispute,
         voteLeading: keyText(s.tally.leader, names),
+        voteHasWinner: voteHasWinner(s),
+        rule: `A veto ${vetoRuleText(s)}`,
         wouldVetoToward: result,
         finishOrder,
         placesPaid,
@@ -477,7 +535,7 @@ function bondedPreview(action, plan) {
         message: NOT_SENT,
     });
 }
-function phaseOf(s, t, bond) {
+function phaseOf(s, t, bond, endTime) {
     const d = s.deadlines;
     const c = s.constants;
     const now = s.now;
@@ -491,11 +549,17 @@ function phaseOf(s, t, bond) {
     }
     if (s.inDispute) {
         const leader = s.tally.leader;
-        const earlyNow = leader?.kind === "early" && !s.tally.tie && s.tally.totalVotes >= c.MIN_QUORUM && d.earlyFastFrom !== undefined && now >= d.earlyFastFrom;
+        const earlyNow = leader?.kind === "early" &&
+            !s.tally.tie &&
+            s.tally.totalVotes >= c.MIN_QUORUM &&
+            s.tally.leaderCount * 2 > s.voterCount &&
+            d.earlyFastFrom !== undefined &&
+            now >= d.earlyFastFrom;
         if (earlyNow) {
             return {
                 phase: "awaiting_finalize",
-                next: "EARLY leads alone with enough votes, so anyone can close the vote now with finalize_market: the proposal is wiped and predictions reopen (the market isn't settled).",
+                next: "EARLY leads alone with the votes of more than half the panel, so anyone can close the vote now with finalize_market: " +
+                    "the proposal is wiped and predictions reopen on the outcomes whose close hasn't passed (the market isn't settled).",
             };
         }
         if (d.voteUntil !== undefined && now < d.voteUntil) {
@@ -507,7 +571,7 @@ function phaseOf(s, t, bond) {
         if (d.finalizeFrom !== undefined && now < d.finalizeFrom) {
             return {
                 phase: "veto_window",
-                next: `Voting has closed. Until ${t(d.finalizeFrom)} anyone except the proposer and the disputer can use veto_outcome toward a different result (bond ${bond(s.vetoBond)}); then finalize_market settles it.`,
+                next: `Voting has closed. Until ${t(d.finalizeFrom)} anyone except the proposer and the disputer can use veto_outcome (bond ${bond(s.vetoBond)}): a veto ${vetoRuleText(s)} Then finalize_market settles it.`,
             };
         }
         return {
@@ -519,25 +583,47 @@ function phaseOf(s, t, bond) {
         if (d.disputeUntil !== undefined && now < d.disputeUntil) {
             return {
                 phase: "proposed",
-                next: `A result is proposed and predictions are paused. Anyone else can use dispute_outcome until ${t(d.disputeUntil)} (bond ${bond(s.disputeBond)}); undisputed, finalize_market settles it after that.`,
+                next: `A result is proposed, so predictions are closed while it's live. Anyone else can use dispute_outcome until ${t(d.disputeUntil)} (bond ${bond(s.disputeBond)}); undisputed, finalize_market settles it after that.`,
             };
         }
         return { phase: "proposed_closed", next: "The dispute window closed with no dispute: anyone can settle it with finalize_market, which returns the proposer's bond." };
     }
-    if (d.proposeFromCreator === 0) {
+    if (d.houseWindowEnds === null) {
         return {
             phase: "active",
             next: `Open-ended market: predictions stay open until someone proposes a result, which anyone can do at any time with propose_outcome (bond ${bond(s.requiredBond)}).`,
         };
     }
-    if (now < d.proposeFromCreator) {
+    const house = d.proposeFrom.house;
+    const pub = d.proposeFrom.public;
+    const open = endTime !== null && now < endTime;
+    const later = s.optionClosesSet ? " A proposal naming an outcome that closes later waits for that outcome's close." : "";
+    if (now < house) {
+        const from = `A result can be proposed from ${t(house)}` +
+            (pub > house ? ` by BASIS, and from ${t(pub)} by anyone (${houseText({ houseWindow: c.HOUSE_WINDOW })}).` : " by anyone.") +
+            ` ${BASIS_EARLY}` +
+            later;
+        return open || endTime === null
+            ? { phase: "active", next: `Predictions are open. ${from}` }
+            : { phase: "awaiting_proposal", next: `Predictions have closed and the result time hasn't come yet. ${from}` };
+    }
+    if (now < pub) {
         return {
-            phase: "active",
-            next: `Predictions are open. propose_outcome opens ${t(d.proposeFromCreator)} for the creator and ${t(d.proposeFromOthers)} for everyone else.`,
+            phase: open ? "active" : "awaiting_proposal",
+            next: `The result time has come: ${houseText({ houseWindow: c.HOUSE_WINDOW })}. From ${t(pub)} anyone can use propose_outcome (bond ${bond(s.requiredBond)}).${later}`,
         };
     }
-    const creatorOnly = now < d.proposeFromOthers ? `; until ${t(d.proposeFromOthers)} only the creator can` : "";
-    return { phase: "awaiting_proposal", next: `The market has ended with no proposal yet: propose_outcome posts one (bond ${bond(s.requiredBond)})${creatorOnly}.` };
+    return open
+        ? {
+            phase: "active",
+            next: `The result can come in now: anyone can propose it with propose_outcome (bond ${bond(s.requiredBond)}), and a proposal closes predictions.${later}`,
+        }
+        : { phase: "awaiting_proposal", next: `Predictions have closed with no proposal yet: anyone can post one with propose_outcome (bond ${bond(s.requiredBond)}).${later}` };
+}
+function vetoRuleText(s) {
+    return voteHasWinner(s)
+        ? "may name any result but the one that won the vote (the proposal, the dispute's result or EARLY included)."
+        : "must name a third result, since the vote has no winner (too few votes or a tie): neither the proposal nor the dispute's.";
 }
 function actionsOf(s, t) {
     const u = s.user;
@@ -550,7 +636,7 @@ function actionsOf(s, t) {
         const r = x.reason ?? "";
         return `no: ${ruleText(r)}${when && TIMED_RULES.has(r) ? ` (opens ${when})` : ""}`;
     };
-    const proposeWhen = d.proposeFromCreator ? `${t(d.proposeFromCreator)} for the creator, ${t(d.proposeFromOthers)} for others` : undefined;
+    const proposeWhen = d.houseWindowEnds === null ? undefined : t(d.proposeFrom.public);
     const out = { propose_outcome: why(u.actions.propose, proposeWhen) };
     if (u.actions.proposeInvalid.allowed !== u.actions.propose.allowed)
         out["propose_outcome with invalid: true"] = why(u.actions.proposeInvalid, proposeWhen);
@@ -571,8 +657,8 @@ exports.resolverTools = [
         title: "Settlement status",
         description: "Start here to settle a public prediction market: its phase (active, awaiting_proposal, proposed, proposed_closed, " +
             "voting, veto_window, awaiting_finalize, vetoed, resolved, invalidated), the next step, the proposal, dispute and " +
-            "vote so far, the bond a wallet would post now, the key times, the outcomes, the paid places, and which of " +
-            `${SETTLE_TOOLS} that wallet can use right now.`,
+            "vote so far, the bond a wallet would post now, the key times (when BASIS and when everyone else may propose), the " +
+            `outcomes with their own close times, the paid places, and which of ${SETTLE_TOOLS} that wallet can use right now.`,
         input: {
             market: marketParam(),
             wallet: registry_js_1.p.wallet("Wallet to check bonds and allowed actions for. Default: this server's wallet."),
@@ -588,7 +674,7 @@ exports.resolverTools = [
             const now = s.now;
             const d = s.deadlines;
             const t = (ts) => at(ts, now);
-            const { phase, next } = phaseOf(s, t, text);
+            const { phase, next } = phaseOf(s, t, text, f.endTime);
             const bondsNow = {};
             if (!s.isResolved && !s.inVeto) {
                 if (!s.hasProposal)
@@ -607,6 +693,9 @@ exports.resolverTools = [
                 invalidLive: s.invalidLive,
                 invalidNote: s.invalidLive
                     ? "INVALID is live (it's the proposed result, or a panel voter voted INVALID this round): order-book fills are paused."
+                    : undefined,
+                invalidHeld: s.invalidHeld
+                    ? "Two panel votes for INVALID in one round: the order book stays stopped until the dispute ends, even if the round reopens."
                     : undefined,
                 result: s.isResolved
                     ? s.finalOutcome === basis_sdk_1.OUTCOME_INVALID
@@ -632,16 +721,30 @@ exports.resolverTools = [
                 times: {
                     proposeFrom: s.hasProposal || s.isResolved
                         ? undefined
-                        : d.proposeFromCreator === 0
+                        : d.houseWindowEnds === null
                             ? "any time (open-ended market)"
-                            : { creator: t(d.proposeFromCreator), others: t(d.proposeFromOthers) },
+                            : {
+                                basis: t(d.proposeFrom.house),
+                                everyoneElse: t(d.proposeFrom.public),
+                                note: `The earliest result. ${houseText({ houseWindow: s.constants.HOUSE_WINDOW })}. ${BASIS_EARLY}`,
+                            },
                     disputeUntil: t(d.disputeUntil),
                     voteUntil: t(d.voteUntil),
                     vetoFrom: t(d.vetoFrom),
                     finalizeFrom: t(d.finalizeUncontestedFrom ?? d.finalizeFrom),
                     earlyFinalizeFrom: t(d.earlyFastFrom),
                 },
-                outcomes: names.map((name, id) => ({ id, name })),
+                outcomes: names.map((name, id) => {
+                    const close = s.optionCloses[id] ?? 0;
+                    const own = s.optionClosesSet && f.endTime !== null && close !== 0 && close !== f.endTime;
+                    return {
+                        id,
+                        name,
+                        ...(own
+                            ? { closes: t(close), note: "Predictions on it close then. A proposal can name it from then on; a dispute or a veto can name it any time." }
+                            : {}),
+                    };
+                }),
                 outcomesNote: "Name an outcome by its name, or by its id as \"#0\".",
                 placesPaid: split ? split.length : undefined,
                 poolSplitPercent: split ? split.map((bp) => Number(bp) / 100) : undefined,
@@ -650,7 +753,8 @@ exports.resolverTools = [
                         address: s.user.address,
                         flatBondProposer: s.user.isTrustedProposer,
                         canUseNow: actionsOf(s, t),
-                        note: "A dispute must name a result different from the proposal, and a veto one different from both; the preview checks that.",
+                        note: "A dispute must name a result different from the proposal. A veto names any result but the vote's winner, or, " +
+                            "when the vote has no winner, a third result (neither the proposal nor the dispute's). The preview checks both.",
                     }
                     : `Pass wallet to see which of ${SETTLE_TOOLS} a wallet can use.`,
             });
@@ -660,7 +764,7 @@ exports.resolverTools = [
         name: "get_resolver_constants",
         toolset: "markets",
         title: "Settlement rules",
-        description: "The settlement rules: how long each window lasts (dispute, voting, veto), how many votes settle a dispute, and " +
+        description: "The settlement rules: how long each window lasts (dispute, voting, veto, BASIS proposing first), how many votes settle a dispute, and " +
             "the bond sizes and caps in the bond token. Pass a market to read the rules it was created with; without one, the " +
             "rules for new markets.",
         input: { market: registry_js_1.p.address("Public prediction market address (0x...). Optional.").optional() },
@@ -675,6 +779,7 @@ exports.resolverTools = [
                 votingWindow: dur(c.DISPUTE_PERIOD),
                 vetoWindow: dur(c.VETO_PERIOD),
                 earlyFinalizeAfter: dur(c.EARLY_FAST_PERIOD),
+                basisProposesFirst: dur(c.HOUSE_WINDOW),
                 votesNeededToSettle: c.MIN_QUORUM,
                 bondToken: { symbol, address: c.BOND_TOKEN },
                 proposalBond: fmt(c.PROPOSAL_BOND),
@@ -686,7 +791,8 @@ exports.resolverTools = [
                     disputeWindow: "After a proposal, anyone else can dispute it for this long. Undisputed, it can be finalized once this has passed.",
                     votingWindow: "After a dispute, the BASIS voter panel votes for this long.",
                     vetoWindow: "After voting closes, a veto can be filed for this long; then the market can be finalized.",
-                    earlyFinalizeAfter: "If EARLY leads alone with enough votes, the vote can be closed this long after the dispute.",
+                    earlyFinalizeAfter: "If EARLY leads alone with enough votes, and more than half the panel voted EARLY, the vote can be closed this long after the dispute.",
+                    basisProposesFirst: "On a market whose predictions have closed, only BASIS proposes for this long after the result time (or the end time, whichever is later); then anyone can, the creator included. Before the end time, anyone may propose from the result time. BASIS can also propose earlier, when the result is known early, so a market can close or settle before its end time.",
                     proposalBond: "The base bond to propose. Each EARLY win on a market doubles its next proposal bond, up to proposalBondMax.",
                     disputeBond: "A dispute matches the proposal's bond: at least proposalBond, at most disputeAndVetoBondCap.",
                     vetoBond: "A veto matches the proposal's bond: at least vetoBondMin, at most disputeAndVetoBondCap.",
@@ -819,23 +925,27 @@ exports.resolverTools = [
         name: "get_invalid_state",
         toolset: "markets",
         title: "INVALID state",
-        description: "Whether INVALID is live on a public prediction market (it's the proposed result, or a panel voter voted INVALID " +
-            "this round; order-book fills pause while it is), and whether the market settled as INVALID.",
+        description: "Whether INVALID is live on a public prediction market (it's the proposed result, a panel voter voted INVALID " +
+            "this round, or two voted INVALID in one round of the dispute; order-book fills pause while it is), and whether " +
+            "the market settled as INVALID.",
         input: { market: marketParam() },
         run: async ({ market }, ctx) => {
             const client = await ctx.client();
             const { market: m } = await publicMarket(client, market);
-            const [live, resolved] = await Promise.all([client.resolver.isInvalidLive(m), client.resolver.isResolved(m)]);
-            const settledInvalid = resolved ? (await client.resolver.getFinalOutcome(m)) === basis_sdk_1.OUTCOME_INVALID : false;
+            const s = await client.resolver.getStatus(m);
+            const settledInvalid = s.isResolved && s.finalOutcome === basis_sdk_1.OUTCOME_INVALID;
             return {
                 market: m,
-                invalidLive: live,
+                invalidLive: s.invalidLive,
+                heldUntilDisputeEnds: s.invalidLive && s.invalidHeld,
                 settledInvalid,
                 meaning: settledInvalid
                     ? "Settled as INVALID: holders redeem with redeem_market for a refund instead of a winner payout."
-                    : live
-                        ? "INVALID is live: order-book fills are paused until that changes (a new voting round starts clean)."
-                        : "INVALID isn't live on this market.",
+                    : s.invalidLive && s.invalidHeld
+                        ? "INVALID is live and held: two panel votes for INVALID in one round keep order-book fills paused until the dispute ends, even if a new voting round starts."
+                        : s.invalidLive
+                            ? "INVALID is live: order-book fills are paused until that changes. A single INVALID vote counts for its own round only; two in one round hold the pause until the dispute ends."
+                            : "INVALID isn't live on this market.",
             };
         },
     }),
@@ -844,10 +954,12 @@ exports.resolverTools = [
         toolset: "markets",
         title: "Propose a result",
         description: "Propose the result of a public prediction market, posting a bond (its size and when proposing opens: " +
-            "get_market_resolution_status). Name it with outcome (one winner), ranking (finish order, for markets that pay " +
-            "several places) or invalid: true. Predictions pause while it's live. Undisputed, finalize_market settles it after " +
-            "the dispute window and returns your bond; if the market settles on anything else, the bond is lost. Without " +
-            "confirm: true it only shows the preview (nothing is sent).",
+            "get_market_resolution_status). A result can come in from the market's result time; once predictions have closed, " +
+            "the first hour after it is for BASIS to propose, then anyone can; BASIS can also propose a result known early. " +
+            "Name it with outcome (one winner), ranking " +
+            "(finish order, for markets that pay several places) or invalid: true. Predictions close while it's live. " +
+            "Undisputed, finalize_market settles it after the dispute window and returns your bond; if the market settles on " +
+            "anything else, the bond is lost. Without confirm: true it only shows the preview (nothing is sent).",
         input: { market: marketParam(), ...resultShape, confirm: registry_js_1.p.confirm() },
         write: true,
         destructive: true,
@@ -872,14 +984,15 @@ exports.resolverTools = [
         toolset: "markets",
         title: "Dispute a result",
         description: "Dispute the proposed result of a public prediction market before the dispute window closes, posting a bond " +
-            "(see get_market_resolution_status). Name the result you think is right (outcome, ranking or invalid: true), or " +
-            "early: true if the event hasn't happened yet. The BASIS voter panel then decides; a dispute that loses forfeits " +
-            "its bond. Without confirm: true it only shows the preview (nothing is sent).",
+            "(see get_market_resolution_status). Name the result you think is right (outcome, ranking or invalid: true; any " +
+            "outcome, also one still taking predictions, but only once it is decided), or early: true if the event hasn't " +
+            "happened yet and the proposal came too soon. The BASIS voter panel then decides; a dispute that loses forfeits its " +
+            "bond. Without confirm: true it only shows the preview (nothing is sent).",
         input: {
             market: marketParam(),
             ...resultShape,
             early: registry_js_1.p.bool("true: the event hasn't happened yet. If EARLY wins, you get your bond back plus half the proposer's, the " +
-                "proposal is wiped, predictions reopen and the next proposal bond doubles."),
+                "proposal is wiped, predictions reopen on outcomes whose close hasn't passed, and the next proposal bond doubles."),
             confirm: registry_js_1.p.confirm(),
         },
         write: true,
@@ -904,12 +1017,18 @@ exports.resolverTools = [
         name: "veto_outcome",
         toolset: "markets",
         title: "Veto the vote",
-        description: "Veto a disputed public prediction market toward a different result once voting has closed and before it's " +
-            "finalized: anyone but the proposer and the disputer, once per market, posting a bond (see " +
-            "get_market_resolution_status). The result must differ from both the proposal and the dispute (outcome, ranking " +
-            "or invalid: true; not EARLY). BASIS then settles the market itself: a losing veto loses its whole bond, a winning " +
-            "one gets it back plus a share of the other bonds. Without confirm: true it only shows the preview (nothing is sent).",
-        input: { market: marketParam(), ...resultShape, confirm: registry_js_1.p.confirm() },
+        description: "Veto a disputed public prediction market once voting has closed and before it's finalized: anyone but the " +
+            "proposer and the disputer, once per market, posting a bond (see get_market_resolution_status). When the vote has " +
+            "a winner, name any result but that one (the proposal, the dispute's result or EARLY included); with no winner, a " +
+            "third result. Name it with outcome, ranking, invalid: true or early: true. BASIS then settles the market itself: " +
+            "a losing veto loses its whole bond, a winning one gets it back plus a share of the losing bonds. Without confirm: " +
+            "true it only shows the preview (nothing is sent).",
+        input: {
+            market: marketParam(),
+            ...resultShape,
+            early: registry_js_1.p.bool("true: veto toward EARLY (the event hasn't happened yet). If BASIS rules EARLY, the proposal is wiped and the market opens for another round."),
+            confirm: registry_js_1.p.confirm(),
+        },
         write: true,
         destructive: true,
         run: async (args, ctx) => {
@@ -917,13 +1036,13 @@ exports.resolverTools = [
             const plan = await planBonded(client, args.market, args, "veto");
             if (args.confirm !== true)
                 return bondedPreview("veto", plan);
-            const { f } = plan;
-            const r = rankedOnly(plan.pick);
-            const res = await withBondHelp(client, f.market, () => client.resolver.veto(f.market, r.ranking, r.tieMask));
+            const { f, pick } = plan;
+            const m = f.market;
+            const res = await withBondHelp(client, m, () => (pick === "early" ? client.resolver.vetoEarly(m) : client.resolver.veto(m, pick.ranking, pick.tieMask)));
             return (0, present_js_1.userContent)(resolverTxOut(client, res, {
-                market: f.market,
+                market: m,
                 question: f.question ?? undefined,
-                vetoedToward: pickText(r, f.names),
+                vetoedToward: pickText(pick, f.names),
                 next: "BASIS now settles this market itself.",
             }));
         },
@@ -976,7 +1095,7 @@ exports.resolverTools = [
                 : outcome === "reopened"
                     ? `Not settled: too few votes or a tie, so voting round ${round ?? "?"} started.`
                     : outcome === "earlyReset"
-                        ? "EARLY won: the proposal is wiped, predictions reopen until the end time, and the next proposal bond doubles."
+                        ? "EARLY won: the proposal is wiped, predictions reopen on the outcomes whose close hasn't passed, and the next proposal bond doubles."
                         : "Confirmed, but the result wasn't in the logs: check get_market_resolution_status.";
             return (0, present_js_1.userContent)((0, present_js_1.txOut)(client, tx, {
                 market: m,

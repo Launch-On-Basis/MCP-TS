@@ -3,6 +3,9 @@ import { z } from "zod";
 import { erc20Abi, formatEther, formatUnits, zeroAddress, type Address } from "viem";
 import {
   BasisApiError,
+  MAX_MATCH_PIECES,
+  MAX_SET_OUTCOMES,
+  MAX_SWEEP_ORDERS,
   OUTCOME_INVALID,
   TxNotConfirmedError,
   ValidationError,
@@ -10,46 +13,72 @@ import {
   maxWithSlippage,
   pairAmount,
   validateRanking,
+  WalletRequiredError,
   type BasisClient,
   type BetQuote,
   type BetRoute,
+  type AgainstOffer,
+  type BuyOffer,
   type BuyOrderResult,
   type BuyOrdersResult,
   type BuyResult,
+  type CancelAgainstOfferResult,
+  type CancelBuyOfferResult,
   type CreateMarketWithMetadataResult,
   type HostKind,
   type ListOrderResult,
   type MainInfo,
   type MarketApproval,
-  type MarketApprovalResponse,
   type MarketDetail,
   type MarketEvent,
   type MarketEventAction,
   type MarketEventsParams,
   type MarketFinal,
+  type MarketLive,
   type MarketMetadataResult,
   type MarketsBase,
   type MarketSummary,
   type MarketTrade,
   type MarketType,
   type MarketUploadError,
+  type MatchSetResult,
+  type MintSetQuote,
+  type MintSetResult,
   type Order,
   type OrderStatus,
+  type PlaceBuyOfferResult,
   type Redeemable,
   type RedeemableRef,
   type RedeemResult,
+  type RepriceOrdersResult,
+  type ReturnSetResult,
+  type SetBlock,
+  type SetMatchPlan,
   type TokenOrderFill,
   type TokenSummary,
   type WalletMarket,
 } from "basis-sdk";
 import { p, tool, type ToolDef } from "../registry.js";
-import { addr, resolveMain, resolveToken, to18, toPairRaw, toTokenRaw, uint, slippageToBps, walletOrSelf } from "../units.js";
+import { addr, resolveMain, resolveToken, to18, toPairRaw, toRaw, toTokenRaw, uint, slippageToBps, walletOrSelf } from "../units.js";
 import { txOut, userContent } from "../present.js";
 import { GuidedError, errorText } from "../errors.js";
 import { outcomeParam, resolveOutcome } from "../outcomes.js";
 import { httpsLink, imageFromUrl, readLocalImage } from "../files.js";
 import { checkSpend, checkSpendTotal } from "../limits.js";
 import { blockText, rewordPredictionRefusal } from "../predict.js";
+import {
+  FROZEN_TEXT,
+  createTimes,
+  outcomeCloseTimesParam,
+  ownClose,
+  reviewFirst,
+  rewordCreate,
+  sentTimes,
+  splitToBps,
+  timeParams,
+  timesOut,
+  type TimesView,
+} from "../create.js";
 
 
 /** A raw integer (bigint or decimal string) in `decimals` as a human string; null/undefined stay null. */
@@ -114,6 +143,31 @@ function ends(sec: number | bigint | null | undefined): string | null {
   return Number(sec) === 0 ? "open-ended" : at(sec);
 }
 
+/** A live market's times for `timesOut`. */
+function liveTimes(live: Pick<MarketLive, "endTime" | "eventEnd" | "resultAnyTime" | "optionCloses">): TimesView {
+  return { endTime: live.endTime, eventEnd: live.eventEnd, resultAnyTime: live.resultAnyTime, closes: live.optionCloses };
+}
+
+/** An outcome's price cap (pair asset per share, 1e18 scale). */
+function capText(ceiling: bigint, symbol: string): string {
+  return ceiling === 0n ? "none: nothing can fill now" : `${human(ceiling)} ${symbol} per share`;
+}
+
+const PRICE_CAP_NOTE =
+  "priceCap: the most a listed share of that outcome can be bought at now. While predictions on it are open it is the " +
+  "live share price (an order listed at 0 fills at it); once they close it is just under what one share can be paid, " +
+  "and orders listed at 0 stop filling.";
+
+/** Whether sets (mint, return, match) trade on a public market now, and why not. */
+function setsText(live: MarketLive): string {
+  if (live.setsOpen) return "open: quote_set, mint_set, return_set and match_offers work now";
+  if (live.resolved) return "closed (resolved)";
+  if (live.endTime === 0n) return "not on this market (sets need an end time)";
+  if (live.outcomes.length > MAX_SET_OUTCOMES) return `not on this market (sets take at most ${MAX_SET_OUTCOMES} outcomes)`;
+  if (!live.bookOpen) return "stopped while the order book is stopped";
+  return "open once predictions close (at the end time)";
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** A market with its host (public or private) and the SDK module that serves that host. */
@@ -144,54 +198,6 @@ async function marketOf(client: BasisClient, value: string, field = "market"): P
   };
 }
 
-/** A whole-number market close time: ISO date, unix seconds (ms accepted), or 0 / "open" for open-ended. */
-function parseEndTime(v: string | number): bigint {
-  if (typeof v === "number") {
-    if (!Number.isInteger(v) || v < 0) throw new ValidationError("end_time", `end_time must be unix seconds, an ISO date or 0; got ${v}.`);
-    return BigInt(v > 1e12 ? Math.floor(v / 1000) : v);
-  }
-  const s = String(v).trim();
-  if (/^(0|open|open-ended|none)$/i.test(s)) return 0n;
-  if (/^\d+$/.test(s)) {
-    const n = BigInt(s);
-    return n > 10n ** 12n ? n / 1000n : n;
-  }
-  const ms = Date.parse(s);
-  if (Number.isNaN(ms)) {
-    throw new ValidationError("end_time", `end_time "${s}" is not a date. Use an ISO date like 2026-12-31T23:59:00Z, unix seconds, or 0 for open-ended.`);
-  }
-  return BigInt(Math.floor(ms / 1000));
-}
-
-/**
- * Payout split in percent ([70, 30]) to basis points ([7000, 3000]), checked by the market's rules: 1 to 10 places,
- * not more than the outcomes, each at least `outcomes` bps, never rising, summing to 100.
- */
-function splitToBps(split: number[] | undefined, outcomes: number): number[] | undefined {
-  if (!split) return undefined;
-  const field = "payout_split_percent";
-  if (split.length > outcomes) {
-    throw new ValidationError(field, `payout_split_percent has ${split.length} places, but the market has only ${outcomes} outcomes.`);
-  }
-  const out: number[] = [];
-  split.forEach((pct, i) => {
-    const bps = Math.round(pct * 100);
-    if (!Number.isFinite(pct) || Math.abs(bps - pct * 100) > 1e-6) {
-      throw new ValidationError(field, `payout_split_percent[${i}] must be a percent with at most 2 decimals; got ${pct}.`);
-    }
-    if (bps < outcomes) {
-      throw new ValidationError(field, `Each place must get at least ${outcomes / 100}% on a market of ${outcomes} outcomes; payout_split_percent[${i}] is ${pct}.`);
-    }
-    if (i > 0 && bps > out[i - 1]) {
-      throw new ValidationError(field, `payout_split_percent must never rise: place ${i + 1} (${pct}%) is above place ${i} (${out[i - 1] / 100}%).`);
-    }
-    out.push(bps);
-  });
-  const sum = out.reduce((a, b) => a + b, 0);
-  if (sum !== 10_000) throw new ValidationError(field, `payout_split_percent must add up to 100; it adds up to ${sum / 100}.`);
-  return out;
-}
-
 const ART_ID = /^(answers|coins|crypto|money|politics|flags|sports|weather|science|tech|entertainment|time|animals|shapes|glyphs)\/[a-z0-9][a-z0-9-]{0,47}$/;
 
 function checkArt(art: Record<string, string>, labels: readonly string[]): void {
@@ -208,28 +214,6 @@ function checkArt(art: Record<string, string>, labels: readonly string[]): void 
     seenIds.add(id);
   }
 }
-
-/**
- * The outcome pictures keyed by the reviewed outcome names. The same names in another order: each picture follows its
- * name; names reworded in place: each picture follows its position; reworded and reordered: refused, since a picture
- * can't be matched to its outcome then.
- */
-function moveArt(art: Record<string, string>, given: readonly string[], reviewed: readonly string[]): Record<string, string> {
-  const g = given.map((o) => o.trim());
-  const r = reviewed.map((o) => o.trim());
-  const moved: Record<string, string> = {};
-  if (JSON.stringify([...g].sort()) === JSON.stringify([...r].sort())) {
-    for (const [label, pic] of Object.entries(art)) moved[label.trim()] = pic;
-    return moved;
-  }
-  if (r.some((o, i) => o !== g[i] && g.includes(o))) {
-    throw new GuidedError("BASIS review changed the order of the outcomes: pictures can't be matched. Nothing was sent.");
-  }
-  for (const [label, pic] of Object.entries(art)) moved[r[g.indexOf(label.trim())]] = pic;
-  return moved;
-}
-
-const FROZEN_TEXT = "A presale phase (frozen: true) needs presale_tokens above 0, more than your seed buys. Nothing was sent.";
 
 const MAX_LINK = 191;
 const MAX_RAW_LINK = 2048;
@@ -361,6 +345,10 @@ const FIELD_NAMES: [RegExp, string][] = [
   [/\btrancheBP\b/g, "payout_split_percent"],
   [/\bpresaleTokens\b/g, "presale_tokens"],
   [/\bendTime\b/g, "end_time"],
+  [/\beventEnd\b/g, "result_time"],
+  [/\boptionCloses\b/g, "outcome_close_times"],
+  [/\bopenEnded\b/g, "open_ended"],
+  [/\baskPrices\b/g, "list_prices"],
   [/\boutcomeArt\b/g, "outcome_art"],
   [/\bpricePerShare\b/g, "price_per_share"],
   [/\bhostedImageUrl\b/g, "hosted_image_url"],
@@ -422,63 +410,37 @@ function reword(e: unknown, pair?: Units): unknown {
   if ((m = /The creation fee is (\d+) wei of the native coin; the wallet holds (\d+)/.exec(msg))) {
     return out(`Not enough ETH for the creation fee: it is ${formatEther(BigInt(m[1]))} ETH, and the wallet holds ${formatEther(BigInt(m[2]))} ETH. Nothing was sent.`);
   }
+  if ((m = /the offer locks (\d+) \(the price plus your fee\), you hold (\d+) \(raw\)/.exec(msg))) {
+    return out(`Not enough ${pair?.symbol ?? "pair asset"} in the wallet: the offer locks ${pa(m[1])} (the price plus your fee), and it holds ${pa(m[2])}. Nothing was sent.`);
+  }
+  if (e.rule === "Price needed" && /so a listing can no longer follow the pool price/.test(msg)) {
+    return out(
+      "Predictions on this outcome have closed, so an order at the live share price (0) would never fill: give price_per_share above 0 " +
+        "(get_share_price shows the most a share can be bought at now). Nothing was sent.",
+    );
+  }
+  if (e.rule === "Price needed" && (m = /^Order (\d+) follows the pool price and can't be repriced/.exec(msg))) {
+    return out(`Order ${m[1]} is listed at the live share price, so it can't be repriced: cancel it (cancel_order) and list the shares again with a price (list_order). Nothing was sent.`);
+  }
+  if (e.rule === "orderPrice" && (m = /^Order (\d+) follows the pool price/.exec(msg))) {
+    return out(`Order ${m[1]} is listed at the live share price, and predictions on its outcome have closed: it no longer fills. Nothing was sent.`);
+  }
+  if (e.rule === "Betting closed" && /only listed shares can be bought/.test(msg)) {
+    return out("Predictions on this outcome have closed: only listed shares can be bought, and none of these orders fills now. Nothing was sent.");
+  }
+  if (e.rule === "nothing to reprice") {
+    const why = msg
+      .replace(/^None of these orders would take a new price \(/, "")
+      .replace(/\)\.?$/, "")
+      .replace(/\b(\d+): /g, "order $1: ")
+      .replace(/one unit of the main/g, "one unit of the market's main");
+    return out(`None of these orders would take a new price (${why}). Nothing was sent.`);
+  }
   if (e.rule === "market rejected") return out(`${msg} Nothing was sent. Change the wording (draft_market can help) and try again.`);
 
   let text = msg;
   for (const [re, name] of FIELD_NAMES) text = text.replace(re, name);
   return text === msg ? e : out(text);
-}
-
-/**
- * A create refusal that names the host or carries unix times, in this tool's words (times as ISO dates). Anything
- * else: `e` itself (`refusal` words the rest).
- */
-function rewordCreate(e: unknown): unknown {
-  if (!(e instanceof ValidationError)) return e;
-  const msg = e.message.replace(/\[basis-sdk\]\s*/g, "");
-  const out = (text: string) => new ValidationError(e.rule, text);
-  switch (e.rule) {
-    case "Approval expired": {
-      const t = /expired at (\d+)/.exec(msg);
-      const when = t ? at(Number(t[1])) : null;
-      return out(`BASIS's approval of this market ran out${when ? ` at ${when}` : ""}, before it was sent. Nothing was sent. Call create_market again.`);
-    }
-    case "Invalid approval":
-      return out("BASIS's approval doesn't match this market. Nothing was sent. Call create_market again.");
-    case "host paused":
-      return out("New public markets are paused right now. Nothing was sent. Try again later.");
-    case "frozen needs presale":
-      return new ValidationError("presale_tokens", FROZEN_TEXT);
-    case "endTime": {
-      const far = /within 1825 days \((\d+)\); got (\d+)/.exec(msg);
-      if (far) return new ValidationError("end_time", `end_time must be within 1825 days (by ${at(Number(far[1]))}); got ${at(Number(far[2]))}. Nothing was sent.`);
-      const soon = /at least (\d+) s ahead[^(]*\((\d+)\); got (\d+)/.exec(msg);
-      if (soon) {
-        const s = Number(soon[1]);
-        const ahead = s >= 3600 && s % 3600 === 0 ? `${s / 3600} hour${s === 3600 ? "" : "s"}` : `${s} s`;
-        return new ValidationError(
-          "end_time",
-          `end_time must be 0 (open-ended) or at least ${ahead} ahead (${at(Number(soon[2]))} or later); got ${at(Number(soon[3])) ?? soon[3]}. Nothing was sent.`,
-        );
-      }
-      return new ValidationError("end_time", "end_time must be 0 (open-ended), or from about 1 hour to 1825 days ahead. Nothing was sent.");
-    }
-    case "convert closed":
-      return out("New markets can't be seeded right now. Nothing was sent. Try again later.");
-    case "pair not active":
-      return out("Trading on this main is paused right now, so no market can be created on it. Nothing was sent. Try another main (get_mains) or try again later.");
-    case "Trading is not enabled":
-      return out("Trading on this main hasn't opened yet, so no seeded market can be created on it. Nothing was sent. Try again once it opens, or use another main (get_mains).");
-    case "ecosystem inactive":
-    case "asset mismatch":
-      return out("Public markets can't be created on this main right now. Nothing was sent. Try another main (get_mains) or try again later.");
-    case "Signer unset":
-    case "resolver unset":
-    case "Not an approved host":
-      return out("New public markets can't be created right now. Nothing was sent. Try again later.");
-    default:
-      return e;
-  }
 }
 
 /** Rethrow a refusal in human units, the pair asset's units read only when needed (never throws a read error). */
@@ -705,7 +667,7 @@ function orderRow(o: Order, names?: readonly string[], symbol?: string): Record<
     sharesLeft: human(o.remaining),
     sharesListed: human(o.totalAmount),
     sharesFilled: human(o.filled),
-    pricePerShare: o.marketPriced ? "live share price" : `${human(o.pricePerShare)}${symbol ? ` ${symbol}` : ""}`,
+    pricePerShare: o.marketPriced ? "live share price (fills only while predictions on the outcome are open)" : `${human(o.pricePerShare)}${symbol ? ` ${symbol}` : ""}`,
     status: o.status,
     fillableNow: o.fillable,
     ...(o.unfillableReason ? { whyNotFillable: o.unfillableReason } : {}),
@@ -906,7 +868,8 @@ function draftOut(res: unknown, marketType?: MarketType): Record<string, unknown
   if (typeof r.cooldownMs === "number" && r.cooldownMs > 0) out.nextDraftInSeconds = Math.ceil(r.cooldownMs / 1000);
   out.next =
     `Check and edit the text, then call ${createToolFor(type)} with name, symbol, outcomes and description (plus ` +
-    "end_time and an image). BASIS may still review and reword the market when it is created.";
+    "end_time, the event's start, or open_ended: true for a question with no date, and an image). BASIS may still " +
+    "review and reword the market when it is created.";
   return out;
 }
 
@@ -988,6 +951,156 @@ const REDEEM_PAGE = 25;
 const REDEEM_BATCH = 10;
 /** Pages of 100 wallet markets looked at to find the resolved ones. */
 const REDEEM_SCAN_PAGES = 10;
+
+
+/** Most orders one reprice_orders call takes. */
+const MAX_REPRICE = 50;
+/** Most offers one cancel_offer call (all: true) cancels: each is its own transaction. */
+const MAX_CANCELS = 20;
+const PRICE_ONE = 10n ** 18n;
+
+const sharePriceParam = (what: string) =>
+  z
+    .union([z.string(), z.number()])
+    .describe(`${what} per share, in the market's pair asset (e.g. 0.42 for 0.42 USDG), 0.001 to 1,000,000.`);
+
+/** A price per share in the book's unit (pair asset per share, 1e18 scale), never 0. */
+function bookPrice(v: string | number, field: string): bigint {
+  const raw = to18(v, field);
+  if (raw === 0n) throw new ValidationError(field, `${field} must be above 0 (0.001 to 1,000,000 of the pair asset per share). Nothing was sent.`);
+  return raw;
+}
+
+/** A set size (1e18 = the whole market) as a percent of the market. */
+function marketPct(fraction: bigint): string {
+  return `${Number((Number(fraction) / 1e16).toFixed(6))}%`;
+}
+
+/** Sets and matching are for public markets only: refuse a private market by its kind, before anything is read. */
+function publicOnly(m: Mkt): void {
+  if (m.kind === "private") {
+    throw new ValidationError("market", "Sets and matching are for public markets only: this is a creator-managed (private) market. Nothing was sent.");
+  }
+}
+
+/** Shares per outcome as named rows (zeros left out). */
+function sharesRows(shares: readonly bigint[] | null, names: readonly string[]): Record<string, unknown>[] | null {
+  if (!shares) return null;
+  return shares.flatMap((s, i) => (s > 0n ? [{ id: i, name: names[i] ?? null, shares: human(s) }] : []));
+}
+
+/**
+ * A set refusal (thrown, or a quote's `blocked`) in plain words: outcomes named, amounts in human units, times as
+ * ISO dates. `input`: the units of what a mint pays with. Null when the rule isn't a set rule.
+ */
+function setText(rule: string, message: string, names: readonly string[], input?: Units): string | null {
+  const msg = message.replace(/\[basis-sdk\]\s*/g, "");
+  const nm = (i: string) => `${names[Number(i)] ?? "outcome"} (#${i})`;
+  const sh = (raw: string) => formatUnits(BigInt(raw), 18);
+  let m: RegExpExecArray | null;
+  switch (rule) {
+    case "Sets closed":
+      if (/is a private market/.test(msg)) return "Sets and matching are for public markets only.";
+      if (/host is paused/.test(msg)) return "Sets are paused right now. Try again later.";
+      if (/it is resolved/.test(msg)) return "This market is resolved, so sets are closed.";
+      if (/open-ended/.test(msg)) return "This market has no end time: sets are only on markets with an end time, once predictions close.";
+      if ((m = /betting is open until (\d+)/.exec(msg))) return `Sets open once predictions close, at ${at(Number(m[1]))}.`;
+      if (/book is stopped/.test(msg)) return "Sets are stopped while the market might be voided (INVALID is proposed or backed by a vote).";
+      if ((m = /it has (\d+) outcomes/.exec(msg))) return `This market has ${m[1]} outcomes: sets take at most ${MAX_SET_OUTCOMES}.`;
+      return "Sets aren't open on this market right now.";
+    case "not whitelisted":
+      return "This market is in its presale phase and the wallet isn't on its whitelist, so it can't mint sets.";
+    case "min bet":
+      return (m = /converts to (\d+) market tokens, under the minimum bet of (\d+)/.exec(msg))
+        ? `That converts to ${sh(m[1])} market tokens, below this market's smallest prediction of ${sh(m[2])}: mint more.`
+        : "That set is below this market's smallest prediction: mint more.";
+    case "set too small":
+      if ((m = /^Outcome (\d+) has no shares/.exec(msg))) return `${nm(m[1])} has no shares, so no set can be returned.`;
+      if ((m = /take outcome (\d+)'s last share/.exec(msg))) return `A part return would take the last share of ${nm(m[1])}: return a little less, or the whole market.`;
+      if ((m = /^Outcome (\d+) would get no shares/.exec(msg))) return `${nm(m[1])} would get no shares from this set: mint more.`;
+      if (/nothing in its pot/.test(msg)) return "This market's pot is empty, so no set can be minted.";
+      if (/make no set to return/.test(msg)) {
+        return "Your unlocked shares make no set to return: you hold none of an outcome, or every share of it is listed. Buy or unlist that outcome first.";
+      }
+      if (/paid nothing/.test(msg)) return `This return would be paid nothing: return more${/slices/.test(msg) ? ", or use fewer slices" : ""}.`;
+      return "That set is too small.";
+    case "Set shares":
+      return (m = /takes (\d+) shares of outcome (\d+); (\d+) of yours are unlocked/.exec(msg))
+        ? `Returning this set takes ${sh(m[1])} shares of ${nm(m[2])}; ${sh(m[3])} of yours are unlocked. Cancel listings first (cancel_order), or return less.`
+        : "Not enough unlocked shares of an outcome for this set: cancel listings first (cancel_order), or return less.";
+    case "leaves dust":
+      return (m = /leave (\d+) market tokens in the pot, under one unit of the main \((\d+)\)/.exec(msg))
+        ? `This return would leave ${sh(m[1])} market tokens in the pot, under one unit of the market's main (${sh(m[2])}): return a little less, or the whole market (max).`
+        : "This return would leave too little in the pot: return a little less, or the whole market (max).";
+    case "fraction":
+      return "percent must be above 0 and at most 100 (the whole market).";
+    case "Frozen":
+      return "The market token is still in its presale: offers can't be matched into sets until it ends.";
+    case "one price per option":
+      return `list_prices needs one price per outcome (${names.length}, in their order), 0 to keep that piece.`;
+    case "order too small":
+      return (m = /The pieces? of outcomes? ([\d, ]+) would be worth/.exec(msg))
+        ? `The piece of ${m[1].split(/,\s*/).map(nm).join(", ")} would be worth under one unit of the market's main at the price given, and the whole mint would fail: keep it (price 0), raise the price, or mint more.`
+        : null;
+    case "minTokens":
+      return "That set is too small to send: mint more.";
+    case "minOut":
+      return "That return is too small to send: return more.";
+    case "quote":
+      return "That amount converts to nothing on this market now: mint more, or pay with the market's pair asset.";
+    case "input":
+      return "pay_with must be the market's pair asset, its main, or the market token.";
+    case "slices 1-25":
+      return "slices must be 1 to 25.";
+    case "insufficient balance":
+      return (m = /The set needs (\d+) raw units of \S+?;? the wallet holds (\d+)/.exec(msg)) && input
+        ? `Not enough ${input.symbol} in the wallet: the set needs ${formatUnits(BigInt(m[1]), input.decimals)} ${input.symbol}, and it holds ${formatUnits(BigInt(m[2]), input.decimals)}.`
+        : null;
+    default:
+      return null;
+  }
+}
+
+/** A quote's `blocked` in plain words (null when nothing blocks it). */
+function blockedText(b: SetBlock | null, names: readonly string[]): string | null {
+  return b ? (setText(b.reason, b.message, names) ?? b.message.replace(/\[basis-sdk\]\s*/g, "")) : null;
+}
+
+/** Rethrow a set refusal in plain words ("Nothing was sent." added), else the market tools' usual rewording. */
+function setRefusal(e: unknown, names: readonly string[], input?: Units): never {
+  if (e instanceof ValidationError) {
+    const t = setText(e.rule, e.message, names, input);
+    if (t) throw new ValidationError(e.rule, `${t} Nothing was sent.`);
+  }
+  throw reword(e);
+}
+
+/** The earn-back meter, in words. */
+function earnBackOut(paid: unknown, collected: unknown, left: unknown): Record<string, unknown> {
+  return {
+    mintFeesPaid: paid,
+    earnedBack: collected,
+    leftToEarnBack: left,
+    meaning: "While leftToEarnBack is above 0, the fee buyers pay on your sales on this market goes to you, up to that amount.",
+  };
+}
+
+/** What a mint costs, from its quote: its value at the live price, the fee plus price impact in percent, its share of the pot. */
+function mintCostOut(q: MintSetQuote): Record<string, unknown> {
+  return {
+    valueNow: q.spotValue,
+    ...(q.costBps !== null ? { costPercent: q.costBps / 100 } : {}),
+    shareOfPotAfter: `${q.shareOfPotBps / 100}%`,
+  };
+}
+
+/** The quote's warnings in words: a set large against the pot, or a costly one. */
+function mintWarnings(q: MintSetQuote): string[] {
+  const out: string[] = [];
+  if (q.largeSet) out.push("This set is over 5% of the pot: several smaller mints lose far less to price impact than one large one.");
+  if (q.highCost && q.costBps !== null) out.push(`The fee plus the mint's own price impact cost about ${q.costBps / 100}% of what you pay.`);
+  return out;
+}
 
 
 export const marketsTools: ToolDef[] = [
@@ -1105,7 +1218,7 @@ export const marketsTools: ToolDef[] = [
     title: "Market creation rules",
     description:
       "What creating a public market on a main needs right now: the minimum seed and seed step (pair asset), the creation " +
-      "fee (ETH), whether BASIS reviews new markets, and the text limits. Check it before create_market.",
+      "fee (ETH), whether BASIS reviews new markets, the time rules and the text limits. Check it before create_market.",
     input: { main: p.main() },
     run: async ({ main }, ctx) => {
       const client = await ctx.client();
@@ -1133,8 +1246,13 @@ export const marketsTools: ToolDef[] = [
           symbol: "1 to 16 letters or digits",
           outcomes: "2 to 150, each up to 120 characters",
           description: "up to 2000 characters",
-          endTime: "0 (open-ended), or from about 1 hour to 1825 days ahead",
-          payoutSplitPercent: "1 to 10 places in percent, never rising, summing to 100, each at least (outcomes / 100)% (default [100]: one winner)",
+          endTime: "required unless open_ended: true; from about 1 hour to 1825 days ahead (for an event, its start)",
+          openEnded: "true only for a question with no date: predictions stay open until the first proposal",
+          resultTime:
+            "optional, with end_time: a date after it (the result waits until then), a date before it or any_time (the result can come in from then, and the first proposal closes predictions)",
+          outcomeCloseTimes:
+            "optional, one per outcome: a date before end_time or 0 (with the market, at least one); one-winner markets with end_time and no result_time only",
+          payoutSplitPercent: "1 to 10 places in percent, fewer places than outcomes, never rising, summing to 100, each at least (outcomes / 100)% (default [100]: one winner)",
           seed: "at least minSeed and a multiple of seedStep",
         },
       };
@@ -1177,19 +1295,18 @@ export const marketsTools: ToolDef[] = [
     toolset: "markets",
     title: "Create a public market",
     description:
-      "Create a public prediction market. When BASIS review is on (get_market_creation_rules), BASIS reviews the market " +
-      "first and may reword it (a refusal says why and nothing is sent); then the market opens with your seed and its " +
-      "picture and details are uploaded. You pay the seed in the main's pair asset plus the creation fee in ETH. Draft " +
-      "the wording with draft_market if you like; private markets are made with private_create_market. After it closes, " +
-      "follow it with get_market_resolution_status: the result is proposed with propose_outcome, challenged with " +
-      "dispute_outcome or veto_outcome, and settled with finalize_market.",
+      "Create a public prediction market. For an event, set end_time to its start. Use open_ended only for questions " +
+      "with no date. When BASIS review is on (get_market_creation_rules), BASIS reviews the market first and may reword " +
+      "it (a refusal says why and nothing is sent); then the market opens with your seed and its picture and details are " +
+      "uploaded. You pay the seed in the main's pair asset plus the creation fee in ETH. Draft the wording with " +
+      "draft_market; private markets are made with private_create_market. The result is settled with " +
+      "get_market_resolution_status, propose_outcome, dispute_outcome, veto_outcome and finalize_market.",
     input: {
       name: z.string().describe('The question, e.g. "Will BTC close above $100k on 31 Dec 2026?" (up to 200 characters).'),
       symbol: z.string().describe("Ticker of the market token, 1 to 16 letters or digits."),
       outcomes: z.array(z.string()).min(2).max(150).describe('The possible answers, 2 to 150, each up to 120 characters, e.g. ["Yes", "No"].'),
-      end_time: z
-        .union([z.string(), z.number()])
-        .describe("When predictions close: an ISO date (2026-12-31T23:59:00Z), unix seconds, or 0 for open-ended. At least about 1 hour ahead, at most 1825 days."),
+      ...timeParams("public"),
+      outcome_close_times: outcomeCloseTimesParam(),
       description: z
         .string()
         .optional()
@@ -1205,7 +1322,7 @@ export const marketsTools: ToolDef[] = [
         .min(1)
         .max(10)
         .optional()
-        .describe("How the pot is split by finishing place, in percent: e.g. [70, 30] for 1st and 2nd. Never rising, summing to 100. Default [100]: one winning outcome."),
+        .describe("How the pot is split by finishing place, in percent: e.g. [70, 30] for 1st and 2nd. Fewer places than outcomes, never rising, summing to 100. Default [100]: one winning outcome."),
       outcome_art: z
         .record(z.string(), z.string())
         .optional()
@@ -1239,18 +1356,18 @@ export const marketsTools: ToolDef[] = [
         : imageUrl
           ? (await imageFromUrl(client, imageUrl, "image_url")).bytes
           : undefined;
-      const endTime = parseEndTime(args.end_time);
       const trancheBP = splitToBps(args.payout_split_percent, args.outcomes.length);
+      const times = createTimes(args, "public", args.outcomes.length, trancheBP?.length ?? 1);
       const seedRaw = args.seed === undefined ? undefined : toPairRaw(info, args.seed, "seed");
       const art = args.outcome_art && Object.keys(args.outcome_art).length ? args.outcome_art : undefined;
       if (art) checkArt(art, args.outcomes);
 
-      const reviewFirst = art !== undefined && (await pm.isGatingEnabled());
+      const reviewBeforeCreate = art !== undefined && (await pm.isGatingEnabled());
 
       const capped = ctx.config.maxSpendUsd !== undefined;
-      if (reviewFirst || capped) {
+      if (reviewBeforeCreate || capped) {
         const costs = await createCosts(client, info, args.outcomes.length, seedRaw);
-        if (reviewFirst) await precheckCreate(client, info, costs);
+        if (reviewBeforeCreate) await precheckCreate(client, info, costs);
         if (capped) {
           await checkSpendTotal(client, [
             { token: info.pairAsset, raw: costs.seed },
@@ -1264,41 +1381,14 @@ export const marketsTools: ToolDef[] = [
       let outcomes = args.outcomes;
       let outcomeArt = art;
       let approval: MarketApproval | undefined;
-      if (art && reviewFirst) {
-        let res: MarketApprovalResponse;
-        try {
-          res = await client.api.approveMarket({
-            marketType: "public",
-            name: name.trim(),
-            symbol: symbol.trim(),
-            description: args.description,
-            outcomes: outcomes.map((o) => o.trim()),
-            endTime,
-            main: info.main,
-            ...(seedRaw !== undefined ? { seedAmount: seedRaw } : {}),
-          });
-        } catch (e) {
-          if (e instanceof BasisApiError && (e.code === "screening_slow" || e.code === "gate_busy")) {
-            const s = e.retryAfter ? Math.ceil(e.retryAfter) : 30;
-            throw new GuidedError(`BASIS is still reviewing this market. Nothing was sent. Call create_market again with the same inputs in about ${s} s.`);
-          }
-          throw e;
-        }
-        if (!res.approved) {
-          throw new GuidedError(
-            `BASIS did not approve this market${res.category ? ` (${res.category})` : ""}: ${res.reason ?? "no reason given"}. Nothing was sent. Change the wording (draft_market can help) and try again.`,
-          );
-        }
-        approval = { signature: res.signature, deadline: res.deadline, signed: res.signed };
-        name = res.signed.name;
-        symbol = res.signed.symbol;
-        const given = args.outcomes.map((o) => o.trim());
-        const reviewed = [...res.signed.outcomes];
-        if (reviewed.length !== given.length) {
-          throw new GuidedError(`BASIS review changed the number of outcomes (${given.length} to ${reviewed.length}). Nothing was sent.`);
-        }
-        outcomeArt = moveArt(art, given, reviewed);
-        outcomes = reviewed;
+      if (art && reviewBeforeCreate) {
+        const rv = await reviewFirst(
+          client,
+          "public",
+          { name, symbol, description: args.description, outcomes, times, main: info.main, ...(seedRaw !== undefined ? { seed: seedRaw } : {}) },
+          art,
+        );
+        ({ approval, name, symbol, outcomes, outcomeArt } = rv);
       }
 
       let r: CreateMarketWithMetadataResult;
@@ -1307,7 +1397,10 @@ export const marketsTools: ToolDef[] = [
           name,
           symbol,
           outcomes,
-          endTime,
+          endTime: times.endTime,
+          openEnded: times.openEnded,
+          eventEnd: times.eventEnd,
+          optionCloses: times.optionCloses,
           trancheBP,
           main: info.main,
           frozen: args.frozen,
@@ -1322,20 +1415,8 @@ export const marketsTools: ToolDef[] = [
           outcomeArt,
         });
       } catch (e) {
-        if (e instanceof TxNotConfirmedError && e.functionName === "approve") throw e;
-        if (e instanceof TxNotConfirmedError) {
-          throw new GuidedError(
-            `The market was sent but isn't confirmed yet: ${e.txHash}. Don't create it again. When get_transaction shows it ` +
-              "confirmed, find the market with get_market_list (creator: your wallet) and add its picture and details with retry_market_metadata.",
-            e.txHash,
-          );
-        }
-        if (e instanceof BasisApiError && (e.code === "screening_slow" || e.code === "gate_busy")) {
-          const s = e.retryAfter ? Math.ceil(e.retryAfter) : 30;
-          throw new GuidedError(`BASIS is still reviewing this market. Nothing was sent. Call create_market again with the same inputs in about ${s} s.`);
-        }
-        const created = rewordCreate(e);
-        if (created !== e) throw created;
+        const created = rewordCreate(e, "public", outcomes.length);
+        if (created !== e || e instanceof TxNotConfirmedError) throw created;
         return refusal(client, info.pairAsset, e);
       }
       const { approval: used, uploadError, sharesPerOutcome, sent, ...rest } = r;
@@ -1343,6 +1424,7 @@ export const marketsTools: ToolDef[] = [
         type: "public",
         basisReview: used ? "approved" : "not required",
         sharesPerOutcome: human(sharesPerOutcome),
+        times: sentTimes("public", times, sent?.outcomes ?? outcomes),
       };
       if (sent) {
         const changed: Record<string, unknown> = {};
@@ -1485,9 +1567,9 @@ export const marketsTools: ToolDef[] = [
     title: "Predict",
     description:
       "Predict on an outcome: buy its shares with the market's pair asset (e.g. USDG) or another token. Preview it with " +
-      "quote_prediction. The minimum shares come from a fresh quote minus slippage. Public or private market. Before the " +
-      "end, shares can be sold only on the order book (list_order); after the result, redeem_market pays out what the " +
-      "result gives your shares, if anything.",
+      "quote_prediction. The minimum shares come from a fresh quote minus slippage. Public or private market. Once " +
+      "predictions on an outcome close, its listed shares can still be bought (buy_multiple_orders). Shares are sold on " +
+      "the order book (list_order) until the result; then redeem_market pays out what the result gives them, if anything.",
     input: {
       market: marketParam(),
       outcome: outcomeParam(),
@@ -1522,7 +1604,7 @@ export const marketsTools: ToolDef[] = [
           paidWith: r.amount.symbol,
           shares: human(r.shares),
           minShares: human(r.minShares),
-          next: "See the position with get_my_shares. Sell before the end with list_order; after the result, use redeem_market.",
+          next: "See the position with get_my_shares. Sell any time before the result with list_order; after it, use redeem_market.",
         }),
       );
     },
@@ -1642,9 +1724,10 @@ export const marketsTools: ToolDef[] = [
     toolset: "markets",
     title: "Market info (live)",
     description:
-      "Live state of one market from the chain, public or private: outcomes with odds, shares out and stakes, the pot and " +
-      "what it sells for, end time, status, payout split, the result with ties, and this wallet's shares. Rules text, " +
-      "volume and counts are in get_market_detail; proposals and disputes on the result are in get_market_resolution_status.",
+      "Live state of one market from the chain, public or private: when predictions close and when the result can come " +
+      "in, outcomes with odds, shares out, stakes, whether predictions on each have closed and its price cap, the pot and " +
+      "what it sells for, status, whether the order book and sets are open, payout split, the result with ties, and this " +
+      "wallet's shares. Rules text and volume: get_market_detail; proposals and disputes: get_market_resolution_status.",
     input: { market: marketParam() },
     run: async ({ market }, ctx) => {
       const client = await ctx.client();
@@ -1660,6 +1743,7 @@ export const marketsTools: ToolDef[] = [
         ranked ? mod.getFinalTieMask(mk) : Promise.resolve(0n),
       ]);
       const nameOf = (id: number) => live.outcomes.find((o) => o.outcomeId === id)?.name ?? `outcome ${id}`;
+      const times = liveTimes(live);
       const next = live.resolved
         ? "Redeem with redeem_market (check first with get_redeemables)."
         : live.kind === "private"
@@ -1674,21 +1758,32 @@ export const marketsTools: ToolDef[] = [
         pairAsset: info.pairSymbol,
         creator: live.creator,
         created: at(live.creationTime),
-        ends: ends(live.endTime),
+        ...timesOut(live.kind, times),
         status: live.status,
         ...(live.resolved ? { result: live.status === "invalid" ? "INVALID (refunds)" : placesText(live.finalRanking, tieMask, nameOf) } : {}),
         paused: live.paused,
         presalePhase: live.frozen,
         ...(live.kind === "private" ? { inviteOnly: live.isPrivate } : {}),
+        orderBook: live.bookOpen
+          ? "open: listed shares and buy offers fill"
+          : live.resolved
+            ? "closed (resolved)"
+            : "stopped: nothing fills while the host is paused or the market might be voided (INVALID proposed or backed by a vote)",
+        ...(live.kind === "public" ? { sets: setsText(live) } : {}),
         payoutSplit: split.map(pctBps),
-        outcomes: live.outcomes.map((o) => ({
-          id: o.outcomeId,
-          name: o.name,
-          odds: pctE18(o.oddsE18),
-          sharesOut: human(o.circulatingShares),
-          staked: tokensText(o.totalCost),
-          ...(live.resolved ? { inResult: o.hasWon } : {}),
-        })),
+        outcomes: live.outcomes.map((o) => {
+          const own = ownClose(times, o.outcomeId);
+          return {
+            id: o.outcomeId,
+            name: o.name,
+            odds: pctE18(o.oddsE18),
+            sharesOut: human(o.circulatingShares),
+            staked: tokensText(o.totalCost),
+            ...(own !== null ? { closes: at(own) } : {}),
+            ...(live.resolved ? { inResult: o.hasWon } : { predictionsClosed: o.closed, priceCap: capText(o.ceiling, info.pairSymbol) }),
+          };
+        }),
+        ...(live.resolved ? {} : { priceCapNote: PRICE_CAP_NOTE }),
         pot: tokensText(live.pot),
         potSellsFor: live.potValue,
         generalPot: tokensText(live.generalPot),
@@ -1706,7 +1801,7 @@ export const marketsTools: ToolDef[] = [
     title: "Shares in a market",
     description:
       "A wallet's shares on each outcome of one market (public or private), with how many are listed in orders and how " +
-      "many are free to list. Shares can't be sold back to the market: sell them with list_order. Positions across every " +
+      "many are free to list. Shares are sold on the order book: list them with list_order. Positions across every " +
       "market are in get_my_predictions.",
     input: {
       market: marketParam(),
@@ -1922,13 +2017,20 @@ export const marketsTools: ToolDef[] = [
     title: "Market detail",
     description:
       "One market as BASIS lists it: the rules text, picture, category, lifecycle stage (active, awaiting proposal, " +
-      "voting, resolved...), the result with ties, outcomes with odds as of the last indexed prediction, payout split, " +
-      "seed, volume and counts. The live chain state is in get_market_info.",
+      "voting, resolved...), when predictions close and the result can come in, the result with ties, outcomes with odds " +
+      "as of the last indexed prediction, payout split, seed, volume and counts. The live chain state (each outcome's " +
+      "price cap, whether predictions on it have closed) is in get_market_info.",
     input: { market: marketParam() },
     run: async ({ market }, ctx) => {
       const client = await ctx.client();
-      const d: MarketDetail = await client.api.getMarket(addr(market, "market"));
+      const mk = addr(market, "market");
+      const d: MarketDetail = await client.api.getMarket(mk);
       const nameOf = (id: number) => d.options.find((o) => o.id === id)?.name ?? d.outcomes.find((o) => o.id === id)?.name ?? `outcome ${id}`;
+      const [t, bookOpen] = await Promise.all([
+        client.marketReader.getTimes(mk, d.hostKind).catch(() => null),
+        d.resolved ? Promise.resolve(false) : client.orderBook.isBookOpen(mk, { host: d.hostKind }).catch(() => null),
+      ]);
+      const times: TimesView | null = t ? { endTime: t.endTime, eventEnd: t.eventEnd, resultAnyTime: t.resultAnyTime, closes: t.optionCloses } : null;
       return userContent({
         market: d.marketToken,
         name: d.name,
@@ -1941,20 +2043,25 @@ export const marketsTools: ToolDef[] = [
         creator: d.creator,
         pairAsset: d.pairSymbol,
         created: at(d.creationTime),
-        ends: ends(d.endTime),
+        ...(times ? timesOut(d.hostKind, times) : { ends: ends(d.endTime) }),
         status: d.status,
         ...(d.deadline ? { stageEnds: at(d.deadline) } : {}),
         resolved: d.resolved,
         ...(d.resolved ? { resolution: d.resolution, result: resultOut(d.final, nameOf) } : {}),
+        ...(!d.resolved && bookOpen !== null ? { orderBook: bookOpen ? "open" : "stopped (paused, or the market might be voided)" } : {}),
         payoutSplit: d.trancheBP ? d.trancheBP.map(pctBps) : null,
-        outcomes: d.outcomes.map((o) => ({
-          id: o.id,
-          name: o.name,
-          odds: pctE18(o.probabilityE18),
-          sharesOut: human(o.circulatingShares),
-          staked: tokensText(o.totalCost),
-          ...(d.resolved ? { inResult: o.hasWon } : {}),
-        })),
+        outcomes: d.outcomes.map((o) => {
+          const own = times ? ownClose(times, o.id) : null;
+          return {
+            id: o.id,
+            name: o.name,
+            odds: pctE18(o.probabilityE18),
+            sharesOut: human(o.circulatingShares),
+            staked: tokensText(o.totalCost),
+            ...(own !== null ? { closes: at(own) } : {}),
+            ...(d.resolved ? { inResult: o.hasWon } : {}),
+          };
+        }),
         pot: tokensText(d.pot),
         generalPot: tokensText(d.generalPot),
         seed: {
@@ -2120,16 +2227,21 @@ export const marketsTools: ToolDef[] = [
     toolset: "markets",
     title: "Sell shares (list an order)",
     description:
-      "Sell shares: list them on the market's order book at a price per share in the pair asset, or 0 to sell at the live " +
-      "share price when filled. The shares stay yours but locked until filled or cancelled (cancel_order). This is the " +
-      "only way to sell shares before the result. Public or private market. Price it with get_share_price.",
+      "Sell shares: list them on the market's order book at a price per share in the pair asset. The buyer pays the fee: " +
+      "you get the whole price. 0 sells at the live share price when filled, only while predictions on the outcome are " +
+      "open: once they close a price is needed, and an order at 0 stops filling. The shares stay yours but locked until " +
+      "filled or cancelled (cancel_order); change the price with reprice_orders. Public or private market. Price it with " +
+      "get_share_price.",
     input: {
       market: marketParam(),
       outcome: outcomeParam(),
       shares: p.amount("Shares to sell."),
       price_per_share: z
         .union([z.string(), z.number()])
-        .describe("Price per share in the market's pair asset (e.g. 0.42 USDG), 0.001 to 1,000,000; or 0 for the live share price at fill time. See get_share_price."),
+        .describe(
+          "Price per share in the market's pair asset (e.g. 0.42 USDG), 0.001 to 1,000,000; or 0 for the live share price at fill time " +
+            "(only while predictions on the outcome are open). The order must be worth at least one unit of the market's main. See get_share_price.",
+        ),
     },
     write: true,
     destructive: true,
@@ -2150,7 +2262,7 @@ export const marketsTools: ToolDef[] = [
           outcome: { id: outcome, name: names[outcome] },
           amount: `${human(r.amount)} shares`,
           pricePerShare: r.pricePerShare === 0n ? "live share price at fill time" : `${human(r.pricePerShare)} ${meta.symbol}`,
-          next: "Cancel it any time with cancel_order (the orderId above).",
+          next: "Change its price with reprice_orders, or cancel it any time with cancel_order (the orderId above).",
         }),
       );
     },
@@ -2176,9 +2288,10 @@ export const marketsTools: ToolDef[] = [
     toolset: "markets",
     title: "Buy from one order",
     description:
-      "Buy shares from one order on the book, paying in the market's pair asset (buyer fee included). The most you pay is " +
-      "set from a fresh quote plus slippage. Orders fill only at or below the live share price. Check with get_order_cost; " +
-      "to sweep several orders with one budget, use buy_multiple_orders.",
+      "Buy shares from one order on the book, paying in the market's pair asset: the price plus your fee (the buyer pays " +
+      "the fee; the seller gets the whole price). The most you pay is set from a fresh quote plus slippage. An order fills " +
+      "only at or below its outcome's price cap (get_share_price); one listed at the live price stops filling once " +
+      "predictions on its outcome close. Check with get_order_cost; several orders with one budget: buy_multiple_orders.",
     input: {
       market: marketParam(),
       order_id: orderIdParam(),
@@ -2216,15 +2329,23 @@ export const marketsTools: ToolDef[] = [
     title: "Buy from several orders",
     description:
       "Buy from several orders on one outcome with one budget in the market's pair asset, in the order you give them " +
-      "(get_order_book lists them cheapest first). Optionally predict with what the orders leave. Orders that can't fill " +
-      "(other outcome, your own, priced above the live share price, closed) are skipped. One order: buy_order.",
+      "(get_order_book lists them cheapest first); you pay each price plus your fee, the sellers get the whole price. " +
+      "Optionally predict with what the orders leave, while predictions on the outcome are open. Orders that can't fill " +
+      "(other outcome, your own, above the price cap, listed at the live price after the close, filled or cancelled) are " +
+      "skipped. One order: buy_order.",
     input: {
       market: marketParam(),
       outcome: outcomeParam('The outcome the orders are on: its name, or its id as "#0".'),
-      order_ids: z.array(z.union([z.string(), z.number()])).min(1).max(100).describe("Order ids to fill, in order (up to 100)."),
+      order_ids: z
+        .array(z.union([z.string(), z.number()]))
+        .min(1)
+        .max(MAX_SWEEP_ORDERS)
+        .describe(`Order ids to fill, in order (up to ${MAX_SWEEP_ORDERS}: one transaction's worth).`),
       budget: p.amount("Most to spend, in the market's pair asset (e.g. USDG)."),
       min_shares: p.optAmount("Least shares to end up with; the purchase fails below it. Default: from fresh quotes minus slippage."),
-      predict_with_rest: p.bool("Also predict with whatever the orders leave of the budget, at the live odds. Default false: the rest stays in your wallet."),
+      predict_with_rest: p.bool(
+        "Also predict with whatever the orders leave of the budget, at the live odds (only while predictions on the outcome are open). Default false: the rest stays in your wallet.",
+      ),
       slippage_percent: p.slippage(),
     },
     write: true,
@@ -2283,8 +2404,9 @@ export const marketsTools: ToolDef[] = [
     toolset: "markets",
     title: "Order cost",
     description:
-      "What filling an order costs, buyer fee included: for a number of shares, or how many shares a budget (pair asset) " +
-      "buys from it. Give shares or budget. Buy it with buy_order.",
+      "What filling an order costs: the price plus the buyer's fee (the buyer pays the fee; the seller gets the whole " +
+      "price), for a number of shares, or how many shares a budget (pair asset) buys from it. Give shares or budget. Buy " +
+      "it with buy_order.",
     input: {
       market: marketParam(),
       order_id: orderIdParam(),
@@ -2310,6 +2432,7 @@ export const marketsTools: ToolDef[] = [
             buyerFee: c.buyerTax,
             totalCost: c.totalCostToBuyer,
             sellerGets: c.netToSeller,
+            note: "A cost sum: it doesn't check that the order can fill now (budget does).",
           };
         }
         if (args.budget === undefined) throw new ValidationError("shares", "Give shares (to price a fill) or budget (to see what it buys).");
@@ -2323,7 +2446,11 @@ export const marketsTools: ToolDef[] = [
           buyerFee: q.buyerTax,
           totalCost: q.totalCostToBuyer,
           ...(q.fill === 0n
-            ? { note: "Fills nothing: the order is filled, cancelled, your own, priced above the live share price, or the budget is too small." }
+            ? {
+                note:
+                  "Fills nothing: the order is filled, cancelled, your own, priced above its outcome's price cap, listed at the live price " +
+                  "after predictions on its outcome closed, or the budget is too small.",
+              }
             : {}),
         };
       } catch (e) {
@@ -2335,21 +2462,34 @@ export const marketsTools: ToolDef[] = [
   tool({
     name: "get_share_price",
     toolset: "markets",
-    title: "Live share price",
+    title: "Share price and price cap",
     description:
-      "The live share price of an outcome in the market's pair asset: orders fill only at or below it, and an order " +
-      "listed at 0 fills at it. It moves with predictions and the market token's price. Use it to price list_order.",
+      "An outcome's price cap in the market's pair asset: listed shares fill only at or below it. While predictions on " +
+      "the outcome are open it is the live share price (an order listed at 0 fills at it); once they close it is just " +
+      "under what one share can be paid, orders listed at 0 stop filling and new listings need a price. Says whether " +
+      "predictions on it have closed. It moves with predictions and the market token's price. Use it to price list_order.",
     input: { market: marketParam(), outcome: outcomeParam() },
     run: async (args, ctx) => {
       const client = await ctx.client();
       const m = await marketOf(client, args.market);
       const names = await m.mod.getOptionNames(m.market);
       const outcome = resolveOutcome(names, args.outcome);
-      const [price, meta] = await Promise.all([
+      const [cap, meta] = await Promise.all([
         client.orderBook.getSharePrice(m.market, outcome, { host: m.kind }),
         client.mains.tokenMeta(m.pairAsset),
       ]);
-      return userContent({ market: m.market, outcome: { id: outcome, name: names[outcome] }, sharePrice: `${human(price)} ${meta.symbol} per share` });
+      return userContent({
+        market: m.market,
+        outcome: { id: outcome, name: names[outcome] },
+        predictionsClosed: cap.closed,
+        priceCap: capText(cap.price, meta.symbol),
+        meaning:
+          cap.price === 0n
+            ? "Nothing can fill right now: the market is resolved, it might be voided, or nobody holds this outcome."
+            : cap.closed
+              ? "Predictions on this outcome have closed: listed shares fill at or below this cap, an order listed at 0 no longer fills, and a new listing needs a price."
+              : "Predictions on this outcome are open: this is the live share price. Listed shares fill at or below it, and an order listed at 0 fills at it.",
+      });
     },
   }),
 
@@ -2375,7 +2515,7 @@ export const marketsTools: ToolDef[] = [
         levels: book.levels.map((l) => ({
           outcome: l.outcomeId,
           outcomeName: names[l.outcomeId] ?? null,
-          pricePerShare: l.marketPriced ? "live share price" : `${human(l.pricePerShare)} ${meta.symbol}`,
+          pricePerShare: l.marketPriced ? "live share price (fills only while predictions on the outcome are open)" : `${human(l.pricePerShare)} ${meta.symbol}`,
           shares: human(l.remaining),
           orders: l.orders,
           orderIds: l.orderIds,
@@ -2426,9 +2566,9 @@ export const marketsTools: ToolDef[] = [
     toolset: "markets",
     title: "Order book fills",
     description:
-      "A market's order book fills, newest first: the order, outcome, buyer and seller, shares, their cost before fees, " +
-      "what the buyer paid (fee included) and what the seller got. Filter by order, outcome, buyer or seller. Cursor-paged. Open " +
-      "orders: get_orders.",
+      "A market's order book fills, newest first: the order, outcome, buyer and seller, shares, their price before the " +
+      "fee, what the buyer paid (the price plus the buyer's fee) and what the seller got (the whole price, plus any fee " +
+      "earned back from minting sets). Filter by order, outcome, buyer or seller. Cursor-paged. Open orders: get_orders.",
     input: {
       market: marketParam(),
       order_id: p.optId("Only fills of this order id."),
@@ -2499,6 +2639,510 @@ export const marketsTools: ToolDef[] = [
         orders: r.data.map((o) => orderRow(o, undefined, o.pairAsset ? symbols.get(o.pairAsset.toLowerCase()) : undefined)),
         pagination: r.pagination,
       };
+    },
+  }),
+
+  tool({
+    name: "reprice_orders",
+    toolset: "markets",
+    title: "Reprice your sell orders",
+    description:
+      "Give your own sell orders on one market new prices, in one transaction: the shares stay listed and each order " +
+      "keeps its id. An order listed at the live price (0) can't be repriced: cancel it and list it again with a price. " +
+      "An order filled or cancelled meanwhile, or whose rest would be worth under one unit of the market's main at its " +
+      "new price, keeps its old price: the result lists those. Works while trading is paused, not after the result. " +
+      "Your orders: get_my_orders.",
+    input: {
+      market: marketParam(),
+      orders: z
+        .array(
+          z.strictObject({
+            order_id: orderIdParam(),
+            price_per_share: sharePriceParam("The new price"),
+          }),
+        )
+        .min(1)
+        .max(MAX_REPRICE)
+        .describe(`The orders and their new prices, 1 to ${MAX_REPRICE}: [{ "order_id": 12, "price_per_share": 0.45 }].`),
+    },
+    write: true,
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      const m = await marketOf(client, args.market);
+      const meta = await client.mains.tokenMeta(m.pairAsset);
+      const changes = args.orders.map((o, i) => {
+        bookPrice(o.price_per_share, `orders[${i}].price_per_share`);
+        return { orderId: uint(o.order_id, `orders[${i}].order_id`), pricePerShare: String(o.price_per_share) };
+      });
+      let r: RepriceOrdersResult;
+      try {
+        r = await client.orderBook.repriceOrders(m.market, changes, { host: m.kind });
+      } catch (e) {
+        throw reword(e, { decimals: meta.decimals, symbol: meta.symbol });
+      }
+      const { repriced, passedOver, ...tx } = r;
+      const why: Record<string, string> = {
+        inactive: "filled or cancelled",
+        "order too small": "what is left would be worth under one unit of the market's main at the new price: cancel it instead (cancel_order)",
+        "changed meanwhile": "it changed while this was being sent: check it with get_my_orders",
+      };
+      return marketTxOut(client, tx, {
+        market: m.market,
+        repriced: repriced.map((x) => ({ orderId: x.orderId, pricePerShare: `${human(x.pricePerShare)} ${meta.symbol}` })),
+        ...(passedOver.length ? { keptOldPrice: passedOver.map((x) => ({ orderId: x.orderId, why: why[x.reason] ?? x.reason })) } : {}),
+      });
+    },
+  }),
+
+  tool({
+    name: "place_buy_offer",
+    toolset: "markets",
+    title: "Leave a buy offer",
+    description:
+      "Leave a buy offer: shares of one outcome at a price per share in the market's pair asset. The price of the shares " +
+      "plus your fee is locked now; holders sell into it at that price any time before the result. It fills only while " +
+      "its price is at or under the outcome's price cap (get_share_price): above it, it waits. Must be worth at least " +
+      "one unit of the market's main. Nothing refunds an open offer at the result: take back what it didn't use with " +
+      "cancel_offer, any time. Public or private market.",
+    input: {
+      market: marketParam(),
+      outcome: outcomeParam(),
+      shares: p.amount("Shares to buy."),
+      price_per_share: sharePriceParam("The price you pay"),
+    },
+    write: true,
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      const m = await marketOf(client, args.market);
+      const [names, meta] = await Promise.all([m.mod.getOptionNames(m.market), client.mains.tokenMeta(m.pairAsset)]);
+      const outcome = resolveOutcome(names, args.outcome);
+      const shares = to18(args.shares, "shares");
+      const price = bookPrice(args.price_per_share, "price_per_share");
+      const cap = await client.orderBook.getSharePrice(m.market, outcome, { host: m.kind });
+      if (ctx.config.maxSpendUsd !== undefined && client.account) {
+        const info = await client.mains.get(m.main);
+        const base = (shares * price * info.pairUnit) / (PRICE_ONE * PRICE_ONE);
+        const rate = BigInt(await client.taxes.getTaxRate(m.market, client.account));
+        await checkSpend(client, m.pairAsset, base + (base * rate) / 10_000n);
+      }
+      let r: PlaceBuyOfferResult;
+      try {
+        r = await client.orderBook.placeBuyOffer(m.market, outcome, shares, String(args.price_per_share), { host: m.kind });
+      } catch (e) {
+        throw reword(e, { decimals: meta.decimals, symbol: meta.symbol });
+      }
+      const { escrow, amount, pricePerShare, ...tx } = r;
+      return userContent(
+        marketTxOut(client, tx, {
+          market: m.market,
+          outcome: { id: outcome, name: names[outcome] },
+          shares: human(amount),
+          pricePerShare: `${human(pricePerShare)} ${meta.symbol}`,
+          locked: escrow,
+          ...(cap.price > 0n && price > cap.price
+            ? { waits: `Its price is above the outcome's price cap now (${capText(cap.price, meta.symbol)}): it fills only once the cap reaches it.` }
+            : {}),
+          next: "Holders can sell into it until the result. Take back what it hasn't used with cancel_offer (the offerId above), any time; after the result too.",
+        }),
+      );
+    },
+  }),
+
+  tool({
+    name: "cancel_offer",
+    toolset: "markets",
+    title: "Cancel an offer",
+    description:
+      "Cancel one of your offers and take back the money it still holds: a buy offer (market and offer_id), or an offer " +
+      "against outcomes (add against: true; public markets). Or all: true to cancel every offer of this wallet that " +
+      "still holds money, of both kinds, open ones included, and take it all back, on one market or across its markets " +
+      `(up to ${MAX_CANCELS} per call; each is its own transaction). Works any time, also while trading is paused and ` +
+      "after the result (open offers are not refunded by themselves). get_claimables lists them with their kind.",
+    input: {
+      market: z.string().optional().describe("Market address (0x...). Needed with offer_id; with all: true, only this market (default: every market of the wallet)."),
+      offer_id: p.optId("The offer's id on that market (from place_buy_offer or get_claimables)."),
+      against: p.bool("true: offer_id is an offer against outcomes (get_claimables shows each offer's kind). Default: a buy offer."),
+      all: p.bool("true: cancel every offer of this wallet that still holds money, buy offers and offers against outcomes, open ones included (on market, or across its markets)."),
+    },
+    write: true,
+    destructive: true,
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      const me = client.account;
+      if (!me) throw new WalletRequiredError();
+      if (args.all) {
+        if (args.offer_id !== undefined) throw new ValidationError("offer_id", "Give offer_id (with market) or all: true, not both. Nothing was sent.");
+        let refs: { market: Address; kind: HostKind }[];
+        let scanCut = false;
+        if (args.market) {
+          const m = await marketOf(client, args.market);
+          refs = [{ market: m.market, kind: m.kind }];
+        } else {
+          refs = [];
+          for (let n = 1; n <= REDEEM_SCAN_PAGES; n++) {
+            const page = await client.api.getWalletMarkets(me, { page: n, limit: 100 });
+            for (const w of page.data) {
+              if (w.hostKind === "public" || w.hostKind === "private") refs.push({ market: addr(w.marketToken, "market"), kind: w.hostKind });
+            }
+            if (!page.pagination.hasMore) break;
+            if (n === REDEEM_SCAN_PAGES) scanCut = true;
+          }
+        }
+        type Owed = { kind: "buy offer"; offer: BuyOffer } | { kind: "offer against outcomes"; offer: AgainstOffer };
+        const owed: Owed[] = [];
+        for (let i = 0; i < refs.length; i += REDEEM_BATCH) {
+          const rows = await Promise.all(
+            refs.slice(i, i + REDEEM_BATCH).map(async (x): Promise<Owed[]> => {
+              const [buys, against] = await Promise.all([
+                client.orderBook.getBuyOffers(x.market, { buyer: me, host: x.kind }),
+                x.kind === "public" ? client.orderBook.getAgainstOffers(x.market, { buyer: me }) : Promise.resolve([] as AgainstOffer[]),
+              ]);
+              return [
+                ...buys.filter((o) => o.refundable && o.escrow > 0n).map((offer): Owed => ({ kind: "buy offer", offer })),
+                ...against.filter((o) => o.refundable && o.escrow > 0n).map((offer): Owed => ({ kind: "offer against outcomes", offer })),
+              ];
+            }),
+          );
+          for (const list of rows) owed.push(...list);
+        }
+        if (!owed.length) {
+          return {
+            status: "nothing to collect",
+            note: `None of this wallet's offers ${args.market ? "on this market " : ""}holds money. Nothing was sent.`,
+            ...(scanCut ? { checked: "Only the wallet's latest 1000 markets on BASIS were looked at: pass market to check an older one." } : {}),
+          };
+        }
+        const results: Record<string, unknown>[] = [];
+        for (const o of owed.slice(0, MAX_CANCELS)) {
+          const row = { market: o.offer.market, kind: o.kind, offerId: o.offer.offerId };
+          try {
+            const r: CancelBuyOfferResult | CancelAgainstOfferResult =
+              o.kind === "buy offer"
+                ? await client.orderBook.cancelBuyOffer(o.offer.market, o.offer.offerId, { host: o.offer.hostKind })
+                : await client.orderBook.cancelAgainstOffer(o.offer.market, o.offer.offerId);
+            results.push({ ...row, status: "cancelled", refund: r.refund, tx: r.hash });
+          } catch (e) {
+            if (e instanceof TxNotConfirmedError) {
+              results.push({ ...row, status: "sent, not confirmed yet", hash: e.txHash, note: "Don't cancel it again: check it with get_transaction." });
+              results.push({ status: "stopped", note: "The other offers weren't cancelled: call cancel_offer with all: true again once that one confirms." });
+              break;
+            }
+            results.push({ ...row, status: "failed", reason: errorText(e) });
+          }
+        }
+        return {
+          results,
+          ...(owed.length > MAX_CANCELS ? { more: `${owed.length - MAX_CANCELS} more offers hold money: call cancel_offer with all: true again.` } : {}),
+          ...(scanCut ? { checked: "Only the wallet's latest 1000 markets on BASIS were looked at: pass market to check an older one." } : {}),
+        };
+      }
+      if (!args.market || args.offer_id === undefined) {
+        throw new ValidationError("offer_id", "Give market and offer_id to cancel one offer (against: true for an offer against outcomes), or all: true to collect every one. Nothing was sent.");
+      }
+      const m = await marketOf(client, args.market);
+      const id = uint(args.offer_id, "offer_id");
+      const against = args.against === true;
+      if (against && m.kind !== "public") {
+        throw new ValidationError("against", "Offers against outcomes exist on public markets only: this market is private. Nothing was sent.");
+      }
+      const what = against ? "Offer against outcomes" : "Buy offer";
+      let r: CancelBuyOfferResult | CancelAgainstOfferResult;
+      try {
+        r = against ? await client.orderBook.cancelAgainstOffer(m.market, id) : await client.orderBook.cancelBuyOffer(m.market, id, { host: m.kind });
+      } catch (e) {
+        if (e instanceof ValidationError && e.rule === "offerBuyer") {
+          const other = against ? "a buy offer? Leave out against" : "an offer against outcomes? Add against: true";
+          throw new ValidationError("offer_id", `${what} ${id} on this market isn't this wallet's (or doesn't exist; ${other}). get_claimables lists yours. Nothing was sent.`);
+        }
+        if (e instanceof ValidationError && e.rule === "nothing to refund") {
+          throw new ValidationError("offer_id", `${what} ${id} is closed and holds nothing more to take back. Nothing was sent.`);
+        }
+        return refusal(client, m.pairAsset, e);
+      }
+      return marketTxOut(client, r, { market: m.market });
+    },
+  }),
+
+  tool({
+    name: "quote_set",
+    toolset: "markets",
+    title: "Quote a set",
+    description:
+      "Market makers, public markets: quote a set (the same slice of every outcome) without sending anything. Give " +
+      "amount to quote minting one (what it is worth, your fee, the price impact, its share of the pot), or percent or " +
+      "max: true to quote returning one (what it pays after the fee); with none of them it quotes the largest return the " +
+      "wallet's shares make. Also shows what is left to earn back of the wallet's mint fees, and why sets can't trade " +
+      "now when they can't (they open once predictions close).",
+    input: {
+      market: marketParam(),
+      amount: p.optAmount("Mint quote: how much to pay, in the market's pair asset (e.g. USDG), or in pay_with's own units."),
+      pay_with: z.string().optional().describe("Mint quote: pay with the market's main or the market token (address or symbol) instead of the pair asset."),
+      percent: z.union([z.string(), z.number()]).optional().describe("Return quote: the set's size as a percent of the whole market (of every outcome's shares), above 0 up to 100."),
+      max: p.bool("Return quote: the largest set the wallet's unlocked shares make."),
+      wallet: p.wallet("Whose fee, shares and earn-back the quote takes. Default: this server's wallet."),
+    },
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      const m = await marketOf(client, args.market);
+      publicOnly(m);
+      const given = [args.amount !== undefined, args.percent !== undefined, args.max === true].filter(Boolean).length;
+      if (given > 1) throw new ValidationError("amount", "Give amount (a mint quote), or percent or max: true (a return quote), not more than one.");
+      if (args.pay_with && args.amount === undefined) throw new ValidationError("pay_with", "pay_with goes with amount (a mint quote).");
+      const who = walletOrSelf(client, args.wallet);
+      const pm = client.predictionMarkets;
+      const [names, earn] = await Promise.all([m.mod.getOptionNames(m.market), pm.getEarnBack(m.market, who)]);
+      const base = { market: m.market, wallet: who, earnBack: earnBackOut(earn.paid, earn.collected, earn.left) };
+      try {
+        if (args.amount !== undefined) {
+          const input = args.pay_with ? await resolveToken(client, args.pay_with, "pay_with") : m.pairAsset;
+          const raw = await toTokenRaw(client, input, args.amount);
+          const q = await pm.quoteMintSet(m.market, raw, { input, minter: who });
+          const warnings = mintWarnings(q);
+          return userContent({
+            ...base,
+            quote: "mint",
+            pay: q.amount,
+            canMintNow: q.blocked === null,
+            ...(q.blocked ? { why: blockedText(q.blocked, names) } : {}),
+            setWorth: q.netTokens,
+            fee: q.fee,
+            feeNote: "Your fee, like a prediction's: you earn it back from the fee your buyers pay on later sales (earnBack).",
+            ...mintCostOut(q),
+            ...(warnings.length ? { warnings } : {}),
+            next: warnings.length
+              ? "Mint it with mint_set and confirm: true (list_prices lists every piece in the same transaction), or mint less."
+              : "Mint it with mint_set (list_prices lists every piece in the same transaction).",
+          });
+        }
+        const size: bigint | "max" = args.percent !== undefined ? toRaw(args.percent, 16, "percent") : "max";
+        if (size !== "max" && (size === 0n || size > PRICE_ONE)) throw new ValidationError("percent", "percent must be above 0 and at most 100 (the whole market).");
+        const q = await pm.quoteReturnSet(m.market, size, { user: who });
+        return userContent({
+          ...base,
+          quote: "return",
+          canReturnNow: q.blocked === null,
+          ...(q.blocked ? { why: blockedText(q.blocked, names) } : {}),
+          size: marketPct(q.fraction),
+          marketTokens: q.tokens,
+          fee: q.fee,
+          feeWaived: q.waived,
+          youGet: q.pairOut,
+          slices: q.slices,
+          youGetInSlices: q.slicedPairOut,
+          note: "Your sell fee is waived up to the part of your own mint fee not earned back yet. Listed shares are locked: cancel listings to return them.",
+          next: "Return it with return_set (percent, or max: true).",
+        });
+      } catch (e) {
+        return setRefusal(e, names);
+      }
+    },
+  }),
+
+  tool({
+    name: "mint_set",
+    toolset: "markets",
+    title: "Mint a set",
+    description:
+      "Market makers, public markets once predictions have closed: mint a set, the same slice of every outcome, paid " +
+      "with an amount of the market's pair asset (default), its main or the market token. You pay your fee like a " +
+      "prediction and earn it back from the fee your buyers pay on later sales. list_prices lists every new piece for " +
+      "sale in the same transaction. A set above 5% of the pot, or one paid in the pair asset whose fee and price " +
+      "impact cost more than about 2% of what you pay, only shows the preview until you call again with confirm: true: " +
+      "several smaller mints lose less. The result shows what the mint cost. Sell the pieces with list_order; return a " +
+      "set with return_set.",
+    input: {
+      market: marketParam(),
+      amount: p.amount("How much to pay, in the market's pair asset (e.g. USDG), or in pay_with's own units."),
+      pay_with: z.string().optional().describe("Pay with the market's main or the market token (address or symbol) instead of the pair asset."),
+      list_prices: z
+        .array(z.union([z.string(), z.number()]))
+        .min(2)
+        .max(MAX_SET_OUTCOMES)
+        .optional()
+        .describe(
+          "List the new pieces for sale in the same transaction: one price per outcome, in their order, in the pair asset per share " +
+            "(0.001 to 1,000,000), or 0 to keep that piece. Each listed piece must be worth at least one unit of the market's main, or nothing is sent.",
+        ),
+      slippage_percent: p.slippage(),
+      confirm: p.bool(
+        "true: mint a set the preview flagged (above 5% of the pot, or, paid in the pair asset, a fee plus price impact above about 2%). Not needed for any other set.",
+      ),
+    },
+    write: true,
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      const m = await marketOf(client, args.market);
+      publicOnly(m);
+      const names = await m.mod.getOptionNames(m.market);
+      const input = args.pay_with ? await resolveToken(client, args.pay_with, "pay_with") : m.pairAsset;
+      const [raw, meta] = await Promise.all([toTokenRaw(client, input, args.amount), client.mains.tokenMeta(input)]);
+      if (args.list_prices && args.list_prices.length !== names.length) {
+        throw new ValidationError("list_prices", `list_prices needs one price per outcome (${names.length}, in their order), 0 to keep that piece. Nothing was sent.`);
+      }
+      const askPrices = args.list_prices?.map((v, i) => {
+        to18(v, `list_prices[${i}]`);
+        return String(v);
+      });
+      await checkSpend(client, input, raw);
+      const units = { decimals: meta.decimals, symbol: meta.symbol };
+      const pm = client.predictionMarkets;
+      const paidIn = args.pay_with ? input : undefined;
+      let q: MintSetQuote;
+      try {
+        q = await pm.quoteMintSet(m.market, raw, { input: paidIn });
+      } catch (e) {
+        return setRefusal(e, names, units);
+      }
+      const warnings = mintWarnings(q);
+      if (q.blocked === null && warnings.length && args.confirm !== true) {
+        return userContent({
+          status: "preview only",
+          market: m.market,
+          pay: q.amount,
+          setWorth: q.netTokens,
+          fee: q.fee,
+          ...mintCostOut(q),
+          warnings,
+          message: "Nothing was sent. Call mint_set again with confirm: true to mint it as it is, or mint less: several smaller mints lose less.",
+        });
+      }
+      let r: MintSetResult;
+      try {
+        r = await pm.mintSet(m.market, raw, {
+          input: paidIn,
+          askPrices,
+          slippageBps: slippageToBps(args.slippage_percent),
+        });
+      } catch (e) {
+        return setRefusal(e, names, units);
+      }
+      const { input: _paidIn, deadline: _sendBy, minTokens, fraction, tokens, fee, pairFee, shares, listed, ...tx } = r;
+      const left = await pm.getEarnBack(m.market).then((e) => e.left, () => null);
+      return userContent(
+        marketTxOut(client, tx, {
+          market: m.market,
+          setWorth: tokens,
+          leastAccepted: minTokens,
+          ...(fraction !== null ? { size: `${marketPct(fraction)} of the market as it was before the mint` } : {}),
+          fee,
+          feeInPairAsset: pairFee,
+          cost: { ...mintCostOut(q), note: "From the quote just before the mint." },
+          ...(left !== null ? { leftToEarnBack: left } : {}),
+          sharesPerOutcome: sharesRows(shares, names),
+          ...(listed.length ? { listed: listed.map((x) => ({ outcome: x.outcome, name: names[x.outcome] ?? null, orderId: x.orderId })) } : {}),
+          next: "Sell the pieces with list_order (reprice listed ones with reprice_orders); return a set with return_set. While leftToEarnBack is above 0, the fee buyers pay on your sales on this market goes to you, up to that amount (quote_set shows it later).",
+        }),
+      );
+    },
+  }),
+
+  tool({
+    name: "return_set",
+    toolset: "markets",
+    title: "Return a set",
+    description:
+      "Market makers, public markets once predictions have closed: return a set, the same fraction of every outcome's " +
+      "shares, for that share of the pot, paid in the pair asset. Give percent (of the whole market) or max: true (the " +
+      "largest set your unlocked shares make). Your sell fee comes off, waived up to the part of your own mint fee not " +
+      "earned back yet. Listed shares are locked: cancel listings first. A part return must leave at least one unit of " +
+      "the market's main in the pot. Quote it with quote_set.",
+    input: {
+      market: marketParam(),
+      percent: z.union([z.string(), z.number()]).optional().describe("The set's size as a percent of the whole market (of every outcome's shares), above 0 up to 100."),
+      max: p.bool("true: the largest set your unlocked shares make."),
+      slices: z.number().int().min(1).max(25).optional().describe("Sell in this many steps in one transaction (1 to 25) to soften price impact. Default: the recommended count."),
+      slippage_percent: p.slippage(),
+    },
+    write: true,
+    destructive: true,
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      if ((args.percent !== undefined) === (args.max === true)) {
+        throw new ValidationError("percent", "Give percent (of the whole market) or max: true, one of them. Nothing was sent.");
+      }
+      const m = await marketOf(client, args.market);
+      publicOnly(m);
+      const names = await m.mod.getOptionNames(m.market);
+      const size: bigint | "max" = args.percent !== undefined ? toRaw(args.percent, 16, "percent") : "max";
+      if (size !== "max" && (size === 0n || size > PRICE_ONE)) throw new ValidationError("percent", "percent must be above 0 and at most 100 (the whole market). Nothing was sent.");
+      let r: ReturnSetResult;
+      try {
+        r = await client.predictionMarkets.returnSet(m.market, size, { slices: args.slices, slippageBps: slippageToBps(args.slippage_percent) });
+      } catch (e) {
+        return setRefusal(e, names);
+      }
+      const { fraction, slices, minOut, tokens, fee, waived, pairOut, shares, ...tx } = r;
+      return marketTxOut(client, tx, {
+        market: m.market,
+        size: marketPct(fraction),
+        slices,
+        marketTokens: tokens,
+        fee,
+        feeWaived: waived,
+        received: pairOut,
+        leastAccepted: minOut,
+        sharesReturned: sharesRows(shares, names),
+      });
+    },
+  }),
+
+  tool({
+    name: "match_offers",
+    toolset: "markets",
+    title: "Match offers into a set",
+    description:
+      "Market makers, public markets once predictions have closed: find buy offers that together cover every outcome " +
+      "(or a buy offer on one outcome plus an offer against it) and match them into a new set. Each offer pays its own " +
+      "price and fee out of its locked money and gets its shares; you pay only gas and keep the market tokens left " +
+      `over. At most ${MAX_MATCH_PIECES} offers per match. It simulates first and sends only when something is left ` +
+      "over; otherwise nothing is sent.",
+    input: {
+      market: marketParam(),
+      min_left_over: p.optAmount("The least market tokens the match must leave you. Default: anything above 0."),
+    },
+    write: true,
+    run: async (args, ctx) => {
+      const client = await ctx.client();
+      const m = await marketOf(client, args.market);
+      publicOnly(m);
+      const names = await m.mod.getOptionNames(m.market);
+      const minSurplus = args.min_left_over === undefined ? undefined : to18(args.min_left_over, "min_left_over");
+      if (minSurplus === 0n) throw new ValidationError("min_left_over", "min_left_over must be above 0: a match must leave you something.");
+      const pm = client.predictionMarkets;
+      let plan: SetMatchPlan | null;
+      try {
+        plan = await pm.findSetMatch(m.market, { minSurplus });
+      } catch (e) {
+        return setRefusal(e, names);
+      }
+      if (!plan) {
+        return {
+          market: m.market,
+          matched: false,
+          note: "No offers on this market make a set that leaves anything over right now. Nothing was sent.",
+        };
+      }
+      let r: MatchSetResult;
+      try {
+        r = await pm.matchSet(m.market, plan, { minSurplus: plan.minSurplus });
+      } catch (e) {
+        return setRefusal(e, names);
+      }
+      const { fraction, minSurplus: floor, cost, pairIn, tokensIn, surplus, shares, ...tx } = r;
+      return marketTxOut(client, tx, {
+        market: m.market,
+        matched: true,
+        kind: plan.kind === "yesNo" ? "a buy offer plus an offer against the same outcome" : "one buy offer per outcome",
+        buyOffers: plan.offerIds,
+        ...(plan.bundleIds.length ? { offersAgainst: plan.bundleIds } : {}),
+        size: marketPct(fraction),
+        setCost: cost,
+        offersPaid: pairIn,
+        boughtWithIt: tokensIn,
+        youKept: surplus,
+        leastAccepted: floor,
+        sharesToBuyers: sharesRows(shares, names),
+      });
     },
   }),
 

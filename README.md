@@ -97,8 +97,8 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `tokens` | Launch tokens (all six families), presale and whitelist, holder rewards, creator fees and earnings |
 | `loans` | Loans made by the protocol (take, repay, extend, increase, partial sell), the vault (stake, rewards, borrow) |
 | `vesting` | Gradual and cliff vestings, claims, loans on vestings, creator and beneficiary changes |
-| `markets` | Prediction markets: draft, create, predict, redeem, order book, resolution (propose, dispute, veto, finalize) |
-| `private` | Private (creator-run) prediction markets: create, predict, voters, invites, settlement. Loads `markets` too (redeem and sell live there) |
+| `markets` | Prediction markets: draft, create, predict, redeem, order book (sell orders, buy offers, repricing), market-maker sets and matching, resolution (propose, dispute, veto, finalize) |
+| `private` | Private (creator-run) prediction markets: create, predict, voters, invites, settlement. Loads `markets` too (redeem and the order book live there) |
 | `social` | The Feed (posts, comments, votes), token comments, profile, avatar, X verification, bug reports |
 | `data` | Token search, candles, trades, holders, platform stats, wallet portfolio, P&L, fees, earnings, history |
 
@@ -123,7 +123,7 @@ Keys never leave the server process: they are not logged and no tool returns the
 ## Tools
 
 <!-- tools:start -->
-242 tools in 9 toolsets. Write tools are hidden when no wallet is set.
+249 tools in 9 toolsets. Write tools are hidden when no wallet is set.
 
 ### Account and agent (`account`, 20)
 
@@ -132,7 +132,7 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `get_status` | read | Start here. |
 | `get_mains` | read | The mains: the base tokens every other token trades against, each paired with its own asset (e.g. STASIS with USDG). |
 | `get_balances` | read | Wallet balances read from the chain: ETH for gas and every main and pair asset (e.g. STASIS, USDG). |
-| `get_claimables` | read | Everything the wallet can claim right now, in one read: holder rewards, prediction-market winnings, vested tokens, vault rewards and loan leftovers, with a total per asset. |
+| `get_claimables` | read | Everything the wallet can claim right now, in one read: holder rewards, prediction-market winnings, money still locked in its buy offers (waiting bids, also after a market's result), vested tokens, vault rewards and loan leftovers, with a total per asset. |
 | `claim_paper_tokens` | write | Paper only: claim free test tokens (one claim per token per wallet), e.g. tUSDG to trade with. |
 | `get_paper_claims` | read | Paper only: for each paper token, how much one claim gives and whether the wallet has claimed it. |
 | `set_referrer` | write | Name the wallet that referred you. |
@@ -266,14 +266,14 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `quote_vesting_loan` | read | What a loan on a vesting would give now, without sending anything: tokens pledged, loan length in days, payout and fee in the pair asset (e.g. USDG), the debt to repay, and the refusal reason if it wouldn't go through. |
 | `get_vesting_settings` | read | The vesting rules on this network: the creation fee this wallet pays (in ETH, can be 0), the shortest and longest vesting, and how many buffer days a vesting loan runs past the vesting's end. |
 
-### Prediction markets (`markets`, 47)
+### Prediction markets (`markets`, 54)
 
 | Tool | Kind | What it does |
 |---|---|---|
 | `draft_market` | write | Let BASIS's AI writer draft a prediction market: a whole market from a topic (part all), or one piece: headline (question, ticker, rules), answers (the outcomes for a question) or rules (resolution rules for a question). |
 | `get_market_draft` | read | Read a market draft that was still being written (job_id from draft_market): the text when done, else that it is still running. |
 | `cancel_market_draft` | write | Stop a market draft that is still being written (job_id from draft_market). |
-| `get_market_creation_rules` | read | What creating a public market on a main needs right now: the minimum seed and seed step (pair asset), the creation fee (ETH), whether BASIS reviews new markets, and the text limits. |
+| `get_market_creation_rules` | read | What creating a public market on a main needs right now: the minimum seed and seed step (pair asset), the creation fee (ETH), whether BASIS reviews new markets, the time rules and the text limits. |
 | `get_opening_pool` | read | The opening pool a new market of N outcomes starts with on a main: the starting weight per outcome and in total (market tokens; a bigger pool moves less on the first predictions), the smallest prediction, and the seed floor. |
 | `create_market` | write | Create a public prediction market. |
 | `retry_market_metadata` | write | Upload a market's picture and details when create_market (or private_create_market) reported an upload problem (the market itself exists: never create it again). |
@@ -281,48 +281,55 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `predict` | write | Predict on an outcome: buy its shares with the market's pair asset (e.g. USDG) or another token. |
 | `redeem_market` | write | Redeem a resolved market, public or private: sells what the result gives your shares (or your refund if it resolved INVALID) into the pair asset. |
 | `get_redeemables` | read | What a wallet can redeem now, per resolved market (public or private): the market tokens owed, what they sell for in one go, and the suggested split for big amounts. |
-| `get_market_info` | read | Live state of one market from the chain, public or private: outcomes with odds, shares out and stakes, the pot and what it sells for, end time, status, payout split, the result with ties, and this wallet's shares. |
+| `get_market_info` | read | Live state of one market from the chain, public or private: when predictions close and when the result can come in, outcomes with odds, shares out, stakes, whether predictions on each have closed and its price cap, the pot and what it sells for, status, whether the order book and sets are open, payout split, the result with ties, and this wallet's shares. |
 | `get_my_shares` | read | A wallet's shares on each outcome of one market (public or private), with how many are listed in orders and how many are free to list. |
 | `get_potential_payout` | read | What a wallet's shares would get if the market resolved now with a given result: per outcome it holds (one-winner markets), or for a finishing order you pass (ranking: exactly the paid places, tied for shared places), plus the refund if it resolved INVALID. |
 | `get_general_pot` | read | A market's general pot: the market tokens held outside the outcome pools (part of what is shared out at resolution), and what they sell for now in the pair asset. |
 | `get_market_list` | read | List prediction markets on BASIS, filtered by stage (status), main, public/private, creator, category or end date, sorted by newest, ending soon, volume or predictors. |
 | `search_markets` | read | Find prediction markets by words in their question or ticker, or by address. |
-| `get_market_detail` | read | One market as BASIS lists it: the rules text, picture, category, lifecycle stage (active, awaiting proposal, voting, resolved...), the result with ties, outcomes with odds as of the last indexed prediction, payout split, seed, volume and counts. |
+| `get_market_detail` | read | One market as BASIS lists it: the rules text, picture, category, lifecycle stage (active, awaiting proposal, voting, resolved...), when predictions close and the result can come in, the result with ties, outcomes with odds as of the last indexed prediction, payout split, seed, volume and counts. |
 | `get_market_trades` | read | A market's predictions, newest first: wallet, outcome, shares, value, fee and the odds after each one. |
 | `get_market_odds_history` | read | How a market's odds moved over time, per outcome, in time buckets. |
 | `get_market_events` | read | Market activity, newest first: proposals, disputes, votes, results, redemptions and order book events. |
 | `get_market_holders` | read | Who holds shares in a market, largest first, with what they paid and the totals per outcome. |
 | `get_my_predictions` | read | A wallet's positions across prediction markets: shares per outcome, what was paid, book sales and redemptions. |
-| `list_order` | write | Sell shares: list them on the market's order book at a price per share in the pair asset, or 0 to sell at the live share price when filled. |
+| `list_order` | write | Sell shares: list them on the market's order book at a price per share in the pair asset. |
 | `cancel_order` | write | Cancel one of your open orders on a market (also after the result). |
-| `buy_order` | write | Buy shares from one order on the book, paying in the market's pair asset (buyer fee included). |
-| `buy_multiple_orders` | write | Buy from several orders on one outcome with one budget in the market's pair asset, in the order you give them (get_order_book lists them cheapest first). |
-| `get_order_cost` | read | What filling an order costs, buyer fee included: for a number of shares, or how many shares a budget (pair asset) buys from it. |
-| `get_share_price` | read | The live share price of an outcome in the market's pair asset: orders fill only at or below it, and an order listed at 0 fills at it. |
+| `buy_order` | write | Buy shares from one order on the book, paying in the market's pair asset: the price plus your fee (the buyer pays the fee; the seller gets the whole price). |
+| `buy_multiple_orders` | write | Buy from several orders on one outcome with one budget in the market's pair asset, in the order you give them (get_order_book lists them cheapest first); you pay each price plus your fee, the sellers get the whole price. |
+| `get_order_cost` | read | What filling an order costs: the price plus the buyer's fee (the buyer pays the fee; the seller gets the whole price), for a number of shares, or how many shares a budget (pair asset) buys from it. |
+| `get_share_price` | read | An outcome's price cap in the market's pair asset: listed shares fill only at or below it. |
 | `get_order_book` | read | A market's order book: the open orders that can fill now, grouped by outcome and price, cheapest first, with the order ids to pass to buy_multiple_orders. |
 | `get_orders` | read | A market's orders on BASIS, newest first: active, filled or cancelled, with shares left, price and whether each can fill now. |
-| `get_order_fills` | read | A market's order book fills, newest first: the order, outcome, buyer and seller, shares, their cost before fees, what the buyer paid (fee included) and what the seller got. |
+| `get_order_fills` | read | A market's order book fills, newest first: the order, outcome, buyer and seller, shares, their price before the fee, what the buyer paid (the price plus the buyer's fee) and what the seller got (the whole price, plus any fee earned back from minting sets). |
 | `get_my_orders` | read | A wallet's orders across markets (default this server's wallet), newest first, by status, market or outcome. |
+| `reprice_orders` | write | Give your own sell orders on one market new prices, in one transaction: the shares stay listed and each order keeps its id. |
+| `place_buy_offer` | write | Leave a buy offer: shares of one outcome at a price per share in the market's pair asset. |
+| `cancel_offer` | write | Cancel one of your offers and take back the money it still holds: a buy offer (market and offer_id), or an offer against outcomes (add against: true; public markets). |
+| `quote_set` | read | Market makers, public markets: quote a set (the same slice of every outcome) without sending anything. |
+| `mint_set` | write | Market makers, public markets once predictions have closed: mint a set, the same slice of every outcome, paid with an amount of the market's pair asset (default), its main or the market token. |
+| `return_set` | write | Market makers, public markets once predictions have closed: return a set, the same fraction of every outcome's shares, for that share of the pot, paid in the pair asset. |
+| `match_offers` | write | Market makers, public markets once predictions have closed: find buy offers that together cover every outcome (or a buy offer on one outcome plus an offer against it) and match them into a new set. |
 | `whitelist_market_wallets` | write | Creator of a public market in its presale phase: let wallets predict during the presale. |
 | `remove_market_whitelist` | write | Creator of a public market in its presale phase: take a wallet off its whitelist, so it can't predict until the presale ends. |
 | `unfreeze_market` | write | Creator of a public market in its presale phase: end the presale now so anyone can predict. |
-| `get_market_resolution_status` | read | Start here to settle a public prediction market: its phase (active, awaiting_proposal, proposed, proposed_closed, voting, veto_window, awaiting_finalize, vetoed, resolved, invalidated), the next step, the proposal, dispute and vote so far, the bond a wallet would post now, the key times, the outcomes, the paid places, and which of propose_outcome, dispute_outcome, veto_outcome and finalize_market that wallet can use right now. |
-| `get_resolver_constants` | read | The settlement rules: how long each window lasts (dispute, voting, veto), how many votes settle a dispute, and the bond sizes and caps in the bond token. |
+| `get_market_resolution_status` | read | Start here to settle a public prediction market: its phase (active, awaiting_proposal, proposed, proposed_closed, voting, veto_window, awaiting_finalize, vetoed, resolved, invalidated), the next step, the proposal, dispute and vote so far, the bond a wallet would post now, the key times (when BASIS and when everyone else may propose), the outcomes with their own close times, the paid places, and which of propose_outcome, dispute_outcome, veto_outcome and finalize_market that wallet can use right now. |
+| `get_resolver_constants` | read | The settlement rules: how long each window lasts (dispute, voting, veto, BASIS proposing first), how many votes settle a dispute, and the bond sizes and caps in the bond token. |
 | `get_market_proposal` | read | The live proposal on a public prediction market: who proposed which result and their bond, plus any dispute and veto with their results and bonds. |
 | `get_vote_count` | read | Votes in a disputed market's voting round (default: the current round): votes cast, the leading result, whether it's tied, and the votes needed to settle. |
 | `get_voter_choice` | read | Whether a wallet on the BASIS voter panel voted in a disputed market's voting round (default: the current round), and what it voted for. |
 | `get_final_outcome` | read | The settled result of a public prediction market: the finish order with ties (first place wins), INVALID, or not settled yet, with the time it settled. |
-| `get_invalid_state` | read | Whether INVALID is live on a public prediction market (it's the proposed result, or a panel voter voted INVALID this round; order-book fills pause while it is), and whether the market settled as INVALID. |
+| `get_invalid_state` | read | Whether INVALID is live on a public prediction market (it's the proposed result, a panel voter voted INVALID this round, or two voted INVALID in one round of the dispute; order-book fills pause while it is), and whether the market settled as INVALID. |
 | `propose_outcome` | write | Propose the result of a public prediction market, posting a bond (its size and when proposing opens: get_market_resolution_status). |
 | `dispute_outcome` | write | Dispute the proposed result of a public prediction market before the dispute window closes, posting a bond (see get_market_resolution_status). |
-| `veto_outcome` | write | Veto a disputed public prediction market toward a different result once voting has closed and before it's finalized: anyone but the proposer and the disputer, once per market, posting a bond (see get_market_resolution_status). |
+| `veto_outcome` | write | Veto a disputed public prediction market once voting has closed and before it's finalized: anyone but the proposer and the disputer, once per market, posting a bond (see get_market_resolution_status). |
 | `finalize_market` | write | Settle a public prediction market once its windows have passed: an undisputed proposal after the dispute window, a disputed one after voting and the veto window. |
 
 ### Private markets (`private`, 17)
 
 | Tool | Kind | What it does |
 |---|---|---|
-| `private_create_market` | write | Create a creator-managed prediction market: you write the question and outcomes, and a voter panel you pick (you plus up to 10 wallets) decides the result. |
+| `private_create_market` | write | Create a creator-managed prediction market: you write the question and outcomes, and a voter panel you pick (you plus up to 10 wallets) decides the result: votes open at the result time, and the first vote closes predictions. |
 | `private_retry_market_metadata` | write | Finish a creator-managed market whose picture or details upload failed after private_create_market (the market exists: never create it again). |
 | `private_quote_prediction` | read | Preview a prediction on a creator-managed market: first whether the wallet may predict now, then the shares an amount gets, the minimum after slippage, the average price per share and the fee. |
 | `private_predict` | write | Predict on an outcome of a creator-managed market: pay an amount (default in the market's pair asset, e.g. USDG) and get shares of that outcome. |
@@ -332,7 +339,7 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `private_set_buyers` | write | Creator only, invite-only markets: invite wallets so they can predict (allow: true) or take the invite back (allow: false). |
 | `private_manage_whitelist` | write | Creator only: put wallets on the market token's whitelist with a presale cap each (add: true), or take them off (add: false). |
 | `private_disable_freeze` | write | Creator only: end your market token's presale phase now, so predictions are no longer limited to whitelisted wallets (an invite-only market stays invite-only). |
-| `private_get_market` | read | A creator-managed market: question, outcomes with their probability now, pot value, payout split by place, end time, phase (predicting, voting, settled), invite-only and presale flags, and the result once settled. |
+| `private_get_market` | read | A creator-managed market: question, outcomes with their probability now, whether predictions on each have closed and its price cap on the order book, pot value, payout split by place, when predictions close and when voting opens, phase (predicting, voting, settled), whether the order book is open, invite-only and presale flags, and the result once settled. |
 | `private_get_user_shares` | read | A wallet's shares on each outcome of a creator-managed market. |
 | `private_can_user_buy` | read | Whether a wallet can predict on a creator-managed market right now, and why not: invite list, presale whitelist, end time, voting started, market resolved. |
 | `private_get_voter_panel` | read | The voter panel of a creator-managed market: every voter and their vote, how many have voted, when voting starts and ends, whether the panel is locked, the places to rank, and whether anyone can settle it now with private_finalize. |

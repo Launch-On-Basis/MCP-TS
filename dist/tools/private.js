@@ -12,6 +12,7 @@ const outcomes_js_1 = require("../outcomes.js");
 const files_js_1 = require("../files.js");
 const limits_js_1 = require("../limits.js");
 const predict_js_1 = require("../predict.js");
+const create_js_1 = require("../create.js");
 const MAX_PANEL = 11;
 const MAX_WALLETS = 100;
 const MAX_OUTCOMES = 150;
@@ -84,72 +85,6 @@ function checkRanking(r, names, paid) {
         throw e;
     }
 }
-function parseEndTime(v) {
-    const bad = () => new basis_sdk_1.ValidationError("end_time", "end_time must be unix seconds, an ISO date like 2026-12-31T18:00:00Z, or 0 for open-ended.");
-    let sec;
-    if (typeof v === "number") {
-        sec = v;
-    }
-    else {
-        const s = v.trim();
-        if (/^\d+$/.test(s)) {
-            sec = Number(s);
-        }
-        else {
-            const ms = Date.parse(s);
-            if (Number.isNaN(ms))
-                throw bad();
-            sec = Math.floor(ms / 1000);
-        }
-    }
-    if (!Number.isSafeInteger(sec) || sec < 0)
-        throw bad();
-    if (sec > 1e11)
-        throw new basis_sdk_1.ValidationError("end_time", "end_time looks like milliseconds: pass unix seconds.");
-    return BigInt(sec);
-}
-function splitToBps(split, outcomes) {
-    if (!split)
-        return undefined;
-    const field = "payout_split_percent";
-    if (split.length > outcomes) {
-        throw new basis_sdk_1.ValidationError(field, `payout_split_percent has ${split.length} places, but the market has only ${outcomes} outcomes. Nothing was sent.`);
-    }
-    const out = [];
-    split.forEach((pct, i) => {
-        const bps = Math.round(pct * 100);
-        if (!Number.isFinite(pct) || Math.abs(bps - pct * 100) > 1e-6) {
-            throw new basis_sdk_1.ValidationError(field, `payout_split_percent[${i}] must be a percent with at most 2 decimals; got ${pct}. Nothing was sent.`);
-        }
-        if (bps < outcomes) {
-            throw new basis_sdk_1.ValidationError(field, `Each place must get at least ${outcomes / 100}% on a market of ${outcomes} outcomes; payout_split_percent[${i}] is ${pct}. Nothing was sent.`);
-        }
-        if (i > 0 && bps > out[i - 1]) {
-            throw new basis_sdk_1.ValidationError(field, `payout_split_percent must never rise: place ${i + 1} (${pct}%) is above place ${i} (${out[i - 1] / 100}%). Nothing was sent.`);
-        }
-        out.push(bps);
-    });
-    const sum = out.reduce((a, b) => a + b, 0);
-    if (sum !== 10_000)
-        throw new basis_sdk_1.ValidationError(field, `payout_split_percent must add up to 100; it adds up to ${sum / 100}. Nothing was sent.`);
-    return out;
-}
-function moveArt(art, given, reviewed) {
-    const g = given.map((o) => o.trim());
-    const r = reviewed.map((o) => o.trim());
-    const moved = {};
-    if (JSON.stringify([...g].sort()) === JSON.stringify([...r].sort())) {
-        for (const [label, pic] of Object.entries(art))
-            moved[label.trim()] = pic;
-        return moved;
-    }
-    if (r.some((o, i) => o !== g[i] && g.includes(o))) {
-        throw new errors_js_1.GuidedError("BASIS review changed the order of the outcomes: pictures can't be matched. Nothing was sent.");
-    }
-    for (const [label, pic] of Object.entries(art))
-        moved[r[g.indexOf(label.trim())]] = pic;
-    return moved;
-}
 const MAX_LINK = 191;
 const MAX_RAW_LINK = 2048;
 const TG_PATH = /^(?:[A-Za-z0-9_]{4,32}|\+[A-Za-z0-9_-]{6,64}|joinchat\/[A-Za-z0-9_-]{6,64})$/;
@@ -208,6 +143,8 @@ const FIELD_NAMES = [
     [/\btwitterx\b/g, "x"],
     [/\bpresaleTokens\b/g, "presale_tokens"],
     [/\bendTime\b/g, "end_time"],
+    [/\beventEnd\b/g, "result_time"],
+    [/\bopenEnded\b/g, "open_ended"],
     [/\bThe market approval (takes|needs)\b/g, "A market $1"],
 ];
 function withFieldNames(e) {
@@ -216,58 +153,12 @@ function withFieldNames(e) {
         msg = msg.replace(re, name);
     return new basis_sdk_1.ValidationError(e.rule, msg);
 }
-const FROZEN_TEXT = "frozen: true needs presale_tokens above 0 (more than your seed buys). Nothing was sent.";
+function createRefusal(e, outcomeCount) {
+    const r = (0, create_js_1.rewordCreate)(e, "private", outcomeCount);
+    return r === e && e instanceof basis_sdk_1.ValidationError ? withFieldNames(e) : r;
+}
 function feeShort(fee, held) {
     return new basis_sdk_1.ValidationError("fee", `Not enough ETH for the creation fee: it is ${(0, viem_1.formatEther)(fee)} ETH, and the wallet holds ${(0, viem_1.formatEther)(held)} ETH. Nothing was sent.`);
-}
-function rewordCreate(e, outcomeCount) {
-    if (e instanceof basis_sdk_1.TxNotConfirmedError && e.functionName === "approve")
-        return e;
-    if (e instanceof basis_sdk_1.TxNotConfirmedError) {
-        return new errors_js_1.GuidedError(`The market was sent but isn't confirmed yet: ${e.txHash}. Don't create it again. When get_transaction shows it ` +
-            "confirmed, find the market with private_get_roles or get_market_list (type private, creator: your wallet) and add " +
-            "its picture and details with private_retry_market_metadata.", e.txHash);
-    }
-    if (e instanceof basis_sdk_1.BasisApiError && (e.code === "screening_slow" || e.code === "gate_busy")) {
-        const s = e.retryAfter ? Math.ceil(e.retryAfter) : 30;
-        return new errors_js_1.GuidedError(`BASIS is still reviewing this market. Nothing was sent. Call private_create_market again with the same inputs in about ${s} s.`);
-    }
-    if (!(e instanceof basis_sdk_1.ValidationError))
-        return e;
-    const n = outcomeCount;
-    switch (e.rule) {
-        case "insufficient balance": {
-            const m = /creation fee is (\d+) wei of the native coin; the wallet holds (\d+)/.exec(e.message);
-            return m ? feeShort(BigInt(m[1]), BigInt(m[2])) : e;
-        }
-        case "market rejected":
-            return new basis_sdk_1.ValidationError("market", `${withFieldNames(e).message} Nothing was sent. Change the wording (draft_market can help) and try again.`);
-        case "Approval expired":
-            return new basis_sdk_1.ValidationError("market", "BASIS's approval of this market ran out before it was sent. Nothing was sent. Call private_create_market again.");
-        case "Invalid approval":
-            return new basis_sdk_1.ValidationError("market", "BASIS's approval doesn't match this market. Nothing was sent. Call private_create_market again.");
-        case "endTime":
-            return new basis_sdk_1.ValidationError("end_time", "end_time must be 0 (open-ended), or from about 1 hour to 1825 days ahead. Nothing was sent.");
-        case "trancheBP":
-            return new basis_sdk_1.ValidationError("payout_split_percent", `payout_split_percent takes 1 to 10 places (no more than the ${n} outcomes), each at least ${n / 100}% on a market of ` +
-                `${n} outcomes, never rising from one place to the next, summing to 100. Nothing was sent.`);
-        case "frozen needs presale":
-            return new basis_sdk_1.ValidationError("presale_tokens", FROZEN_TEXT);
-        case "host paused":
-            return new basis_sdk_1.ValidationError("paused", "New creator-managed markets are paused right now. Nothing was sent. Try again later.");
-        case "convert closed":
-            return new basis_sdk_1.ValidationError("seed", "New markets can't be seeded right now. Nothing was sent. Try again later.");
-        case "pair not active":
-            return new basis_sdk_1.ValidationError("main", "Trading on this main is paused right now, so no market can be created on it. Nothing was sent. Try another main (get_mains) or try again later.");
-        case "Trading is not enabled":
-            return new basis_sdk_1.ValidationError("main", "Trading on this main hasn't opened yet, so no seeded market can be created on it. Nothing was sent. Try again once it opens, or use another main (get_mains).");
-        case "ecosystem inactive":
-        case "asset mismatch":
-        case "Signer unset":
-            return new basis_sdk_1.ValidationError("main", "Creator-managed markets can't be created on this main right now. Nothing was sent. Try another main (get_mains) or try again later.");
-        default:
-            return withFieldNames(e);
-    }
 }
 const ART_ID = /^(answers|coins|crypto|money|politics|flags|sports|weather|science|tech|entertainment|time|animals|shapes|glyphs)\/[a-z0-9][a-z0-9-]{0,47}$/;
 function checkArt(art, outcomes) {
@@ -326,7 +217,7 @@ function rewordVote(e) {
         case "already voted":
             return new basis_sdk_1.ValidationError("vote", "This wallet has already voted on this market: a vote can't be changed.");
         case "voting not open":
-            return new basis_sdk_1.ValidationError("vote", `Voting hasn't started yet${when ? `: it starts at ${when}` : ""}.`);
+            return new basis_sdk_1.ValidationError("vote", `Voting hasn't started yet${when ? `: it opens at the market's result time, ${when}` : ""}. Nothing was sent.`);
         case "market resolved":
             return new basis_sdk_1.ValidationError("market", "This market is already settled. Holders claim with redeem_market.");
         case "voting window open":
@@ -421,9 +312,11 @@ exports.privateTools = [
         toolset: "private",
         title: "Create a creator-managed market",
         description: "Create a creator-managed prediction market: you write the question and outcomes, and a voter panel you pick (you plus " +
-            "up to 10 wallets) decides the result. BASIS may review the market first and refuse it (it says why, and nothing is " +
-            "sent) or adjust its wording. Costs the seed plus gas, and an ETH creation fee where one applies (ETH is real on paper " +
-            "too; see private_get_min_seed). For a public market settled by BASIS use create_market.",
+            "up to 10 wallets) decides the result: votes open at the result time, and the first vote closes predictions. For an " +
+            "event, set end_time to its start. Use open_ended only for questions with no date. BASIS may review the market first " +
+            "and refuse it (it says why, and nothing is sent) or adjust its wording. Costs the seed plus gas, and an ETH creation " +
+            "fee where one applies (ETH is real on paper too; see private_get_min_seed). For a public market settled by BASIS " +
+            "use create_market.",
         input: {
             name: zod_1.z.string().describe("The question or title, up to 200 characters."),
             symbol: zod_1.z.string().describe("Market token symbol, 1 to 16 letters or digits."),
@@ -432,10 +325,7 @@ exports.privateTools = [
                 .min(2)
                 .max(MAX_OUTCOMES)
                 .describe("Outcome labels in order, 2 to 150, each up to 120 characters. The first is outcome #0."),
-            end_time: zod_1.z
-                .union([zod_1.z.string(), zod_1.z.number()])
-                .describe("When predictions close: unix seconds or an ISO date (e.g. 2026-12-31T18:00:00Z), at least an hour ahead. Voting starts " +
-                "then. 0 = open-ended: voters can vote any time and the first vote closes predictions."),
+            ...(0, create_js_1.timeParams)("private"),
             invite_only: zod_1.z
                 .boolean()
                 .describe("true: invite-only for the whole life of the market: only wallets you invite (and you) can predict, and BASIS doesn't " +
@@ -454,8 +344,8 @@ exports.privateTools = [
                 .min(1)
                 .max(10)
                 .optional()
-                .describe("How the pot is split by finishing place, in percent: [70, 20, 10] pays the top three. Up to 10 places, never " +
-                "rising, sums to 100. Default [100]: winner takes all."),
+                .describe("How the pot is split by finishing place, in percent: [70, 20, 10] pays the top three. Up to 10 places and " +
+                "fewer places than outcomes, never rising, sums to 100. Default [100]: winner takes all."),
             frozen: registry_js_1.p.bool("true: start in a presale phase: only wallets on the market token's whitelist (private_manage_whitelist) can predict " +
                 "until the presale fills or you end it with private_disable_freeze. Needs presale_tokens, more than your seed buys. " +
                 "Separate from invite_only: an invite-only market stays invite-only after its presale. Default false."),
@@ -471,10 +361,10 @@ exports.privateTools = [
                 throw new basis_sdk_1.ValidationError("image_url", "A market needs one picture: give image_url (an https link) or image_file_path (a local image), not both.");
             }
             const imageUrl = args.image_url ? (0, files_js_1.httpsLink)(args.image_url, "image_url") : undefined;
-            const endTime = parseEndTime(args.end_time);
-            const trancheBP = splitToBps(args.payout_split_percent, args.outcomes.length);
+            const trancheBP = (0, create_js_1.splitToBps)(args.payout_split_percent, args.outcomes.length);
+            const times = (0, create_js_1.createTimes)(args, "private", args.outcomes.length, trancheBP?.length ?? 1);
             if (args.frozen && !args.presale_tokens)
-                throw new basis_sdk_1.ValidationError("presale_tokens", FROZEN_TEXT);
+                throw new basis_sdk_1.ValidationError("presale_tokens", create_js_1.FROZEN_TEXT);
             checkLinks({ website: args.website, telegram: args.telegram, x: args.x });
             const art = args.outcome_art && Object.keys(args.outcome_art).length ? args.outcome_art : undefined;
             if (art)
@@ -486,15 +376,15 @@ exports.privateTools = [
                     : undefined;
             const info = await (0, units_js_1.resolveMain)(client, args.main);
             const seed = args.seed === undefined ? undefined : (0, units_js_1.toPairRaw)(info, args.seed, "seed");
-            const reviewFirst = art !== undefined && (await pmk.isGatingEnabled());
-            if (reviewFirst && (await pmk.isPaused())) {
+            const reviewBeforeCreate = art !== undefined && (await pmk.isGatingEnabled());
+            if (reviewBeforeCreate && (await pmk.isPaused())) {
                 throw new errors_js_1.GuidedError("New creator-managed markets are paused right now. Nothing was sent.");
             }
-            if (reviewFirst || ctx.config.maxSpendUsd !== undefined) {
+            if (reviewBeforeCreate || ctx.config.maxSpendUsd !== undefined) {
                 const [sizes, fee] = await Promise.all([client.marketReader.marketSizes("private", info.main, args.outcomes.length), pmk.getCreationFee(info.main)]);
                 const floor = (args.invite_only ? sizes.minSeedPrivateEvent : sizes.minSeed) ?? sizes.minSeed;
                 const seedRaw = seed ?? floor;
-                if (reviewFirst) {
+                if (reviewBeforeCreate) {
                     if (seedRaw < floor || (seedRaw !== 0n && sizes.seedStep > 0n && seedRaw % sizes.seedStep !== 0n)) {
                         const f = (0, basis_sdk_1.pairAmount)(floor, info);
                         const st = (0, basis_sdk_1.pairAmount)(sizes.seedStep, info);
@@ -512,37 +402,18 @@ exports.privateTools = [
             let outcomes = args.outcomes;
             let outcomeArt = art;
             let approval;
-            if (reviewFirst && art) {
-                const given = args.outcomes.map((o) => o.trim());
-                let res;
-                try {
-                    res = await client.api.approveMarket({
-                        marketType: "private",
-                        name: name.trim(),
-                        symbol: symbol.trim(),
-                        description: args.description,
-                        outcomes: given,
-                        endTime,
-                        main: info.main,
-                        privateEvent: args.invite_only,
-                        ...(seed !== undefined ? { seedAmount: seed } : {}),
-                    });
-                }
-                catch (e) {
-                    throw rewordCreate(e, given.length);
-                }
-                if (!res.approved) {
-                    throw new errors_js_1.GuidedError(`BASIS did not approve this market${res.category ? ` (${res.category})` : ""}: ${res.reason ?? "no reason given"}. Nothing was sent. Change the wording (draft_market can help) and try again.`);
-                }
-                const reviewed = [...res.signed.outcomes];
-                if (reviewed.length !== given.length) {
-                    throw new errors_js_1.GuidedError(`BASIS review returned ${reviewed.length} outcomes for the ${given.length} you gave, so the market can't be created from it. Nothing was sent. Check the outcomes and try again.`);
-                }
-                outcomeArt = moveArt(art, given, reviewed);
-                approval = { signature: res.signature, deadline: res.deadline, signed: res.signed };
-                name = res.signed.name;
-                symbol = res.signed.symbol;
-                outcomes = reviewed;
+            if (reviewBeforeCreate && art) {
+                const rv = await (0, create_js_1.reviewFirst)(client, "private", {
+                    name,
+                    symbol,
+                    description: args.description,
+                    outcomes,
+                    times,
+                    main: info.main,
+                    privateEvent: args.invite_only,
+                    ...(seed !== undefined ? { seed } : {}),
+                }, art);
+                ({ approval, name, symbol, outcomes, outcomeArt } = rv);
             }
             let r;
             try {
@@ -550,7 +421,9 @@ exports.privateTools = [
                     name,
                     symbol,
                     outcomes,
-                    endTime,
+                    endTime: times.endTime,
+                    openEnded: times.openEnded,
+                    eventEnd: times.eventEnd,
                     privateEvent: args.invite_only,
                     trancheBP,
                     main: info.main,
@@ -567,7 +440,7 @@ exports.privateTools = [
                 });
             }
             catch (e) {
-                throw rewordCreate(e, outcomes.length);
+                throw createRefusal(e, outcomes.length);
             }
             const { approval: used, uploadError, sharesPerOutcome, sent, ...rest } = r;
             const next = [];
@@ -580,7 +453,7 @@ exports.privateTools = [
                 next.push("Presale phase: whitelist wallets with private_manage_whitelist. It ends when the presale fills, or end it early with private_disable_freeze.");
             }
             const changed = rewording(args, sent);
-            const extra = { basisReview: used ? "approved" : "not required" };
+            const extra = { basisReview: used ? "approved" : "not required", times: (0, create_js_1.sentTimes)("private", times, sent?.outcomes ?? outcomes) };
             if (changed) {
                 extra.rewordedByReview = changed;
                 if (art && changed.outcomes) {
@@ -744,7 +617,8 @@ exports.privateTools = [
         toolset: "private",
         title: "Vote on the result",
         description: "Cast your vote on the result, if you're on the market's voter panel. Once per voter, and it can't be changed. Voting " +
-            "starts at the end time (open-ended markets: any time, and the first vote closes predictions). Give exactly one of " +
+            "opens at the market's result time (its end time unless it set another; open-ended markets: any time), and the " +
+            "first vote closes predictions, on dated markets too. Give exactly one of " +
             "outcome (markets that pay one place), ranking with tied (markets that pay several places: placesToRank in " +
             "private_get_voter_panel) or invalid: true. For a BASIS-managed market see get_market_resolution_status.",
         input: {
@@ -933,9 +807,10 @@ exports.privateTools = [
         name: "private_get_market",
         toolset: "private",
         title: "Creator-managed market",
-        description: "A creator-managed market: question, outcomes with their probability now, pot value, payout split by place, end time, " +
-            "phase (predicting, voting, settled), invite-only and presale flags, and the result once settled. Also its resolution " +
-            "rules from the BASIS site. get_market_info shows the live figures for any market.",
+        description: "A creator-managed market: question, outcomes with their probability now, whether predictions on each have closed " +
+            "and its price cap on the order book, pot value, payout split by place, when predictions close and when voting " +
+            "opens, phase (predicting, voting, settled), whether the order book is open, invite-only and presale flags, and the " +
+            "result once settled. Also its resolution rules from the BASIS site. get_market_info shows the live figures for any market.",
         input: { market: marketParam() },
         run: async ({ market }, ctx) => {
             const client = await ctx.client();
@@ -952,6 +827,9 @@ exports.privateTools = [
             const names = [];
             for (const o of live.outcomes)
                 names[o.outcomeId] = o.name;
+            const votesFrom = live.endTime === 0n ? live.creationTime : live.eventEnd !== 0n ? live.eventEnd : live.endTime;
+            const votingOpen = now >= votesFrom;
+            const closed = live.endTime !== 0n && now >= live.endTime;
             let phase;
             if (live.status === "invalid")
                 phase = "resolved INVALID";
@@ -959,10 +837,12 @@ exports.privateTools = [
                 phase = "resolved";
             else if (firstVote !== 0n)
                 phase = now >= firstVote + window ? "voting over: anyone can settle it with private_finalize" : "voting (predictions closed)";
-            else if (live.endTime !== 0n && now >= live.endTime)
-                phase = "predictions closed: waiting for the panel to vote";
+            else if (closed)
+                phase = votingOpen ? "predictions closed: waiting for the panel to vote" : `predictions closed: the panel can vote from ${iso(votesFrom)}`;
+            else if (live.endTime === 0n)
+                phase = "taking predictions (open-ended: the first vote closes them)";
             else
-                phase = live.endTime === 0n ? "taking predictions (open-ended: the first vote closes them)" : "taking predictions";
+                phase = votingOpen ? "taking predictions; the panel can vote now, and the first vote closes them" : "taking predictions";
             let result = null;
             if (live.resolved) {
                 const [tie, at] = await Promise.all([client.privateMarkets.getFinalTieMask(m), client.privateMarkets.getResolvedAt(m)]);
@@ -990,17 +870,28 @@ exports.privateTools = [
                 inviteOnly: live.isPrivate,
                 presalePhase: live.frozen,
                 created: iso(live.creationTime),
-                endTime: live.endTime === 0n ? "open-ended" : iso(live.endTime),
+                ...(0, create_js_1.timesOut)("private", { endTime: live.endTime, eventEnd: live.eventEnd, resultAnyTime: live.resultAnyTime, closes: [] }),
                 firstVote: iso(firstVote),
                 votingEnds: firstVote === 0n ? null : iso(firstVote + window),
+                orderBook: live.bookOpen ? "open" : live.resolved ? "closed (resolved)" : "stopped (paused, or the market might be voided)",
                 payoutSplitPercent: bp.map((b) => b / 100),
                 outcomes: live.outcomes.map((o) => ({
                     id: o.outcomeId,
                     name: o.name,
                     probabilityPercent: o.probability / 100,
                     shares: units18(o.circulatingShares),
-                    ...(live.resolved ? { inResult: o.hasWon } : {}),
+                    ...(live.resolved
+                        ? { inResult: o.hasWon }
+                        : {
+                            predictionsClosed: o.closed,
+                            priceCap: o.ceiling === 0n ? "none: nothing can fill now" : `${units18(o.ceiling)} ${info.pairSymbol} per share`,
+                        }),
                 })),
+                ...(live.resolved
+                    ? {}
+                    : {
+                        priceCapNote: "priceCap: the most a listed share of that outcome can be bought at now (the live share price while predictions are open; just under what one share can be paid once they close).",
+                    }),
                 potValue: live.potValue,
                 result,
                 site,
@@ -1106,7 +997,8 @@ exports.privateTools = [
                 voted: `${panel.votedCount} of ${panel.voters.length}`,
                 panelLocked: locked,
                 seatsLeft: locked ? 0 : Math.max(0, MAX_PANEL - panel.voters.length),
-                votingStarts: iso(md.endTime === 0n ? md.creationTime : md.endTime),
+                votingStarts: panel.votesFrom <= md.creationTime ? "any time (from the market's creation)" : iso(panel.votesFrom),
+                votingOpen: panel.votingOpen,
                 firstVote: iso(panel.firstVoteTime),
                 votingWindowMinutes: Number(panel.votingWindow) / 60,
                 votingEnds: iso(panel.votingEndsAt),

@@ -13,11 +13,14 @@ function text(reason, kind) {
         case "market resolved":
             return "This market is resolved, so predictions are over.";
         case "Betting closed":
-            return "Predictions on this market closed at its end time.";
+            return ((kind === "private"
+                ? "Predictions on this market have closed: its end time has passed, or the panel has started voting."
+                : "Predictions on this outcome have closed: its own close time or the market's end time has passed.") +
+                " Its listed shares can still be bought: see get_order_book and buy_multiple_orders.");
         case "Outcome proposed":
-            return "A result has been proposed, so predictions are closed.";
+            return "A result has been proposed, so predictions are closed. Listed shares can still be bought while the order book is open.";
         case "voting started":
-            return "Voting has started on this open-ended market, so predictions are closed.";
+            return "The panel has started voting on this market, so predictions are closed. Listed shares can still be bought while the order book is open.";
         case "outcome":
             return `That outcome isn't on this market. See its outcomes with ${kind === "private" ? "private_get_market" : "get_market_info"}.`;
         case "not whitelisted":
