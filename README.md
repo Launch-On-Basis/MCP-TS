@@ -123,7 +123,7 @@ Keys never leave the server process: they are not logged and no tool returns the
 ## Tools
 
 <!-- tools:start -->
-249 tools in 9 toolsets. Write tools are hidden when no wallet is set.
+252 tools in 9 toolsets. Write tools are hidden when no wallet is set.
 
 ### Account and agent (`account`, 20)
 
@@ -266,7 +266,7 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `quote_vesting_loan` | read | What a loan on a vesting would give now, without sending anything: tokens pledged, loan length in days, payout and fee in the pair asset (e.g. USDG), the debt to repay, and the refusal reason if it wouldn't go through. |
 | `get_vesting_settings` | read | The vesting rules on this network: the creation fee this wallet pays (in ETH, can be 0), the shortest and longest vesting, and how many buffer days a vesting loan runs past the vesting's end. |
 
-### Prediction markets (`markets`, 54)
+### Prediction markets (`markets`, 57)
 
 | Tool | Kind | What it does |
 |---|---|---|
@@ -306,6 +306,9 @@ Keys never leave the server process: they are not logged and no tool returns the
 | `reprice_orders` | write | Give your own sell orders on one market new prices, in one transaction: the shares stay listed and each order keeps its id. |
 | `place_buy_offer` | write | Leave a buy offer: shares of one outcome at a price per share in the market's pair asset. |
 | `cancel_offer` | write | Cancel one of your offers and take back the money it still holds: a buy offer (market and offer_id), or an offer against outcomes (add against: true; public markets). |
+| `sell_into_buy_offers` | write | Sell shares of one outcome straight into the buy offers waiting on it: each offer pays its own price, and its buyer pays the fee on top. |
+| `place_offer_against` | write | Public winner-takes-all markets, once predictions have closed: predict against one outcome (or several) by offering to buy a payout that pays if any other outcome wins. |
+| `fill_offer_against` | write | Public markets, once predictions have closed: fill an offer against outcomes from sell orders, one listed order on each outcome the offer pays on (yours or anyone's; by default the cheapest that hold enough). |
 | `quote_set` | read | Market makers, public markets: quote a set (the same slice of every outcome) without sending anything. |
 | `mint_set` | write | Market makers, public markets once predictions have closed: mint a set, the same slice of every outcome, paid with an amount of the market's pair asset (default), its main or the market token. |
 | `return_set` | write | Market makers, public markets once predictions have closed: return a set, the same fraction of every outcome's shares, for that share of the pot, paid in the pair asset. |

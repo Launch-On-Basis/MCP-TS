@@ -54,7 +54,7 @@ const blockedText = (b) => (b === null ? null : (BLOCKED[b] ?? `The chain would 
 const KIND = {
     buy: "buy",
     sell: "sell",
-    cross: "swap across mains",
+    cross: "swap from one token to another",
     hop: "swap through an outside exchange",
 };
 async function metaOf(client, t) {
@@ -246,6 +246,11 @@ async function presentSwapQuote(client, q) {
         out.route = await routeText(client, q.path);
     if (q.kind)
         out.kind = KIND[q.kind] ?? q.kind;
+    if (q.kind === "cross") {
+        const [a, b] = await Promise.all([client.mains.mainOf(q.tokenIn), client.mains.mainOf(q.tokenOut)]).catch(() => [null, null]);
+        if (a && b)
+            out.kind = a.toLowerCase() === b.toLowerCase() ? "swap between two tokens on the same main" : "swap across mains";
+    }
     out.fees = fees;
     out.canSend = q.blocked === null;
     if (q.blocked !== null)

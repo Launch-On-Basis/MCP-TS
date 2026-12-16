@@ -151,6 +151,16 @@ function at(ts: number | undefined, now: number): string | undefined {
   return ts > now ? `${iso(ts)} (in ${dur(ts - now)})` : `${iso(ts)} (${dur(now - ts)} ago)`;
 }
 
+/**
+ * When a proposal is accepted from (deadlines.proposeFrom): 0 (BASIS: any result at any time) and 1 (a result that may
+ * come any time) are "any time", never a 1970 date; a time already past is "now".
+ */
+function proposeAt(ts: number | undefined, now: number): string | undefined {
+  if (ts === undefined) return undefined;
+  if (ts <= 1) return "any time";
+  return ts > now ? at(ts, now) : `now (since ${iso(ts)})`;
+}
+
 
 type Fmt = (raw: bigint | null | undefined) => Amount | null;
 
@@ -544,7 +554,7 @@ async function planBonded(client: BasisClient, market: string, args: ResultArgs,
     const invalid = ranked.ranking.length === 0;
     const x = invalid ? u.actions.proposeInvalid : u.actions.propose;
     if (f.endTime === null) {
-      refuse(action, x, t(d.proposeFrom.public));
+      refuse(action, x, proposeAt(d.proposeFrom.public, s.now));
     } else {
       const opens = proposeOpens(clk, ranked.ranking);
       if (clk.endTime !== 0 && !u.isTrustedProposer && clk.now < opens) {
@@ -808,7 +818,7 @@ function actionsOf(s: ResolverStatus, t: (ts?: number) => string | undefined): R
     const r = x.reason ?? "";
     return `no: ${ruleText(r)}${when && TIMED_RULES.has(r) ? ` (opens ${when})` : ""}`;
   };
-  const proposeWhen = d.houseWindowEnds === null ? undefined : t(d.proposeFrom.public);
+  const proposeWhen = d.houseWindowEnds === null ? undefined : proposeAt(d.proposeFrom.public, s.now);
   const out: Record<string, string> = { propose_outcome: why(u.actions.propose, proposeWhen) };
   if (u.actions.proposeInvalid.allowed !== u.actions.propose.allowed) out["propose_outcome with invalid: true"] = why(u.actions.proposeInvalid, proposeWhen);
   out.dispute_outcome = why(u.actions.dispute);
@@ -899,8 +909,8 @@ export const resolverTools: ToolDef[] = [
               : d.houseWindowEnds === null
                 ? "any time (open-ended market)"
                 : {
-                    basis: t(d.proposeFrom.house),
-                    everyoneElse: t(d.proposeFrom.public),
+                    basis: proposeAt(d.proposeFrom.house, now),
+                    everyoneElse: proposeAt(d.proposeFrom.public, now),
                     note: `The earliest result. ${houseText({ houseWindow: s.constants.HOUSE_WINDOW })}. ${BASIS_EARLY}`,
                   },
           disputeUntil: t(d.disputeUntil),

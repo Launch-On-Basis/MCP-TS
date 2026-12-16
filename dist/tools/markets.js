@@ -864,6 +864,77 @@ function setRefusal(e, names, input) {
     }
     throw reword(e);
 }
+const BOOK_BLOCK_RULES = new Set([
+    "Sets closed", "not whitelisted", "order too small", "pair unit", "host paused", "market resolved", "Book closed",
+    "Unlocked shares", "no buy offers", "bundle", "above ceiling", "set too small", "ask", "no ask", "one ask per option",
+    "asks above the bundle",
+]);
+function bookBlockText(b, names, pair) {
+    const msg = b.message.replace(/\[basis-sdk\]\s*/g, "");
+    const rule = b.reason ?? b.rule ?? "";
+    const nm = (i) => `${names[Number(i)] ?? "outcome"} (#${i})`;
+    const sh = (raw) => (0, viem_1.formatUnits)(BigInt(raw), 18);
+    const pa = (raw) => `${(0, viem_1.formatUnits)(BigInt(raw), pair.decimals)} ${pair.symbol}`;
+    let m;
+    switch (rule) {
+        case "Sets closed":
+            if (/host is paused/.test(msg))
+                return "Offers against outcomes are paused right now. Try again later.";
+            if (/it is resolved/.test(msg))
+                return "This market is resolved.";
+            if (/open-ended/.test(msg))
+                return "This market has no end time: offers against outcomes are only on markets with an end time, once predictions close.";
+            if ((m = /betting is open until (\d+)/.exec(msg)))
+                return `Offers against outcomes open once predictions close, at ${at(Number(m[1]))}.`;
+            if (/book is stopped/.test(msg))
+                return "Stopped while the market might be voided (INVALID is proposed or backed by a vote).";
+            if (/podium/.test(msg))
+                return "This market pays by place: offers against outcomes need a market with one winner.";
+            if ((m = /it has (\d+) outcomes/.exec(msg)))
+                return `This market has ${m[1]} outcomes: offers against outcomes take at most ${basis_sdk_1.MAX_SET_OUTCOMES}.`;
+            return "Offers against outcomes aren't open on this market right now.";
+        case "not whitelisted":
+            return "This market is in its presale phase and the wallet isn't on its whitelist.";
+        case "Book closed":
+            return "Buy offers take no sales while the market might be voided (INVALID is proposed or backed by a vote).";
+        case "Unlocked shares":
+            return (m = /holds (\d+) unlisted shares of outcome (\d+) \(raw\), below the (\d+) to sell/.exec(msg))
+                ? `The wallet holds ${sh(m[1])} unlisted shares of ${nm(m[2])}, fewer than the ${sh(m[3])} to sell. Listed shares are locked: cancel those orders (cancel_order) to sell them here.`
+                : "Not enough unlisted shares of this outcome. Listed shares are locked: cancel those orders (cancel_order) to sell them here.";
+        case "no buy offers":
+            return "No buy offer on this outcome takes a sale now (none at or under the outcome's price cap, or only your own). List the shares with list_order instead.";
+        case "bundle":
+            if ((m = /has (\d+) units of payout left \(raw\); (\d+) can't fill/.exec(msg)))
+                return `The offer has ${sh(m[1])} market tokens of payout left: fill at most that (leave payout out for all of it).`;
+            if ((m = /money pays for (\d+) units of payout now \(raw\)/.exec(msg)))
+                return `The offer's locked money pays for ${sh(m[1])} market tokens of payout now: fill less.`;
+            return "That offer is closed (filled or cancelled), or doesn't exist.";
+        case "above ceiling":
+            return (m = /pays ([\d.]+) per unit, above the ([\d.]+) a unit fills at now/.exec(msg))
+                ? `The offer's price (${m[1]} ${pair.symbol} per market token of payout) is above what a unit fills at now (${m[2]} ${pair.symbol}): it waits until the market token's price rises.`
+                : "The offer's price is above what a unit fills at now: it waits until the market token's price rises.";
+        case "set too small":
+            return "This market is empty: there are no shares to buy.";
+        case "one ask per option":
+            return (m = /pays on (\d+) outcomes/.exec(msg))
+                ? `order_ids needs one sell order for each of the ${m[1]} outcomes the offer pays on, in outcome order.`
+                : "order_ids needs one sell order for each outcome the offer pays on, in outcome order.";
+        case "ask":
+            return (m = /^Sell order (\d+) can't fill outcome (\d+)'s leg \((\d+) shares/.exec(msg))
+                ? `Sell order ${m[1]} can't fill ${nm(m[2])}'s part (${sh(m[3])} shares): it must be open, on that outcome, listed with a price, not the offer buyer's own, and hold enough.`
+                : "One of the orders can't fill its outcome's part: it must be open, on that outcome, listed with a price, not the offer buyer's own, and hold enough.";
+        case "no ask":
+            return (m = /on outcome (\d+) holds the (\d+) shares/.exec(msg))
+                ? `No sell order with a price on ${nm(m[1])} holds the ${sh(m[2])} shares its part needs (the offer buyer's own don't count). List some with list_order, or fill less.`
+                : "An outcome has no sell order that can fill its part: list some with list_order, or fill less.";
+        case "asks above the bundle":
+            return (m = /cost (\d+) together \(raw\), above the (\d+) offer/.exec(msg))
+                ? `The orders cost ${pa(m[1])} together, more than the offer pays (${pa(m[2])}): pick cheaper orders, or wait for some.`
+                : "The orders cost more than the offer pays: pick cheaper orders, or wait for some.";
+        default:
+            return msg;
+    }
+}
 function earnBackOut(paid, collected, left) {
     return {
         mintFeesPaid: paid,
@@ -2479,7 +2550,7 @@ exports.marketsTools = [
             "after the result (open offers are not refunded by themselves). get_claimables lists them with their kind.",
         input: {
             market: zod_1.z.string().optional().describe("Market address (0x...). Needed with offer_id; with all: true, only this market (default: every market of the wallet)."),
-            offer_id: registry_js_1.p.optId("The offer's id on that market (from place_buy_offer or get_claimables)."),
+            offer_id: registry_js_1.p.optId("The offer's id on that market (from place_buy_offer, place_offer_against or get_claimables)."),
             against: registry_js_1.p.bool("true: offer_id is an offer against outcomes (get_claimables shows each offer's kind). Default: a buy offer."),
             all: registry_js_1.p.bool("true: cancel every offer of this wallet that still holds money, buy offers and offers against outcomes, open ones included (on market, or across its markets)."),
         },
@@ -2584,6 +2655,247 @@ exports.marketsTools = [
                 return refusal(client, m.pairAsset, e);
             }
             return marketTxOut(client, r, { market: m.market });
+        },
+    }),
+    (0, registry_js_1.tool)({
+        name: "sell_into_buy_offers",
+        toolset: "markets",
+        title: "Sell into buy offers",
+        description: "Sell shares of one outcome straight into the buy offers waiting on it: each offer pays its own price, and its " +
+            "buyer pays the fee on top. By default the best-priced offers that can take the sale now are used, as many as the " +
+            `shares need (at most ${basis_sdk_1.MAX_SALE_OFFERS}). Listed shares are locked: cancel those orders to sell them here. ` +
+            "Without confirm: true it only shows the preview (which offers, how many shares they take, what you get). Public " +
+            "or private market, before the result.",
+        input: {
+            market: marketParam(),
+            outcome: (0, outcomes_js_1.outcomeParam)(),
+            shares: registry_js_1.p.amount("Shares to sell."),
+            offer_ids: zod_1.z
+                .array(zod_1.z.union([zod_1.z.string(), zod_1.z.number()]))
+                .min(1)
+                .max(basis_sdk_1.MAX_SALE_OFFERS)
+                .optional()
+                .describe(`Only these buy offers, in this order (ids from get_claimables or the market's offers), 1 to ${basis_sdk_1.MAX_SALE_OFFERS}. Default: the best prices first.`),
+            slippage_percent: registry_js_1.p.slippage(),
+            confirm: registry_js_1.p.confirm(),
+        },
+        write: true,
+        destructive: true,
+        run: async (args, ctx) => {
+            const client = await ctx.client();
+            const m = await marketOf(client, args.market);
+            const [names, meta] = await Promise.all([m.mod.getOptionNames(m.market), client.mains.tokenMeta(m.pairAsset)]);
+            const outcome = (0, outcomes_js_1.resolveOutcome)(names, args.outcome);
+            const shares = (0, units_js_1.to18)(args.shares, "shares");
+            if (shares === 0n)
+                throw new basis_sdk_1.ValidationError("shares", "shares must be above 0. Nothing was sent.");
+            const offerIds = args.offer_ids?.map((x, i) => (0, units_js_1.uint)(x, `offer_ids[${i}]`));
+            const units = { decimals: meta.decimals, symbol: meta.symbol };
+            const head = { market: m.market, outcome: { id: outcome, name: names[outcome] ?? null } };
+            if (args.confirm !== true) {
+                let q;
+                try {
+                    q = await client.orderBook.quoteSellIntoBuyOffers(m.market, outcome, shares, { host: m.kind, offerIds });
+                }
+                catch (e) {
+                    throw reword(e, units);
+                }
+                return {
+                    status: "preview only",
+                    ...head,
+                    canSellNow: q.blocked === null,
+                    ...(q.blocked ? { why: bookBlockText(q.blocked, names, units) } : {}),
+                    offers: q.offerIds,
+                    sharesTaken: human(q.sold),
+                    ...(q.blocked === null && q.sold < shares ? { note: `The offers take ${human(q.sold)} of the ${human(shares)} shares; the rest stays yours.` } : {}),
+                    youGet: q.net,
+                    message: q.blocked ? "Nothing was sent." : "Nothing was sent. Call sell_into_buy_offers again with confirm: true to sell.",
+                };
+            }
+            let r;
+            try {
+                r = await client.orderBook.sellIntoBuyOffers(m.market, outcome, shares, { host: m.kind, offerIds, slippageBps: (0, units_js_1.slippageToBps)(args.slippage_percent) });
+            }
+            catch (e) {
+                if (e instanceof basis_sdk_1.ValidationError && BOOK_BLOCK_RULES.has(e.rule))
+                    throw new basis_sdk_1.ValidationError(e.rule, `${bookBlockText(e, names, units)} Nothing was sent.`);
+                return refusal(client, m.pairAsset, e);
+            }
+            const { outcome: _o, offerIds: sentIds, minNet, sold, net, sales, ...tx } = r;
+            return marketTxOut(client, tx, {
+                ...head,
+                offers: sentIds,
+                sharesSold: sold === null ? null : human(sold),
+                received: net,
+                leastAccepted: minNet,
+                sales: sales.map((s) => ({ offerId: s.offerId, shares: human(s.amount), price: s.base, received: s.sellerNet })),
+            });
+        },
+    }),
+    (0, registry_js_1.tool)({
+        name: "place_offer_against",
+        toolset: "markets",
+        title: "Offer against outcomes",
+        description: "Public winner-takes-all markets, once predictions have closed: predict against one outcome (or several) by " +
+            "offering to buy a payout that pays if any other outcome wins. payout is in market tokens, price_per_unit in the " +
+            "market's pair asset per market token of payout; the price of the payout plus your fee is locked now. Sellers of " +
+            "the other outcomes fill it, all together, in part or whole; it fills only while its price is at or under the " +
+            "limit the preview shows, and waits above it. Without confirm: true it only shows the preview. Take back what it " +
+            "didn't use with cancel_offer (against: true), any time.",
+        input: {
+            market: marketParam(),
+            against: zod_1.z
+                .union([(0, outcomes_js_1.outcomeParam)(), zod_1.z.array((0, outcomes_js_1.outcomeParam)()).min(1)])
+                .describe("The outcome to predict against (its name, or its id as \"#0\"), or a list of them. The offer pays if any other outcome wins."),
+            payout: registry_js_1.p.amount("The payout wanted if any other outcome wins, in market tokens."),
+            price_per_unit: zod_1.z
+                .union([zod_1.z.string(), zod_1.z.number()])
+                .describe("The price per market token of payout, in the market's pair asset (e.g. 0.6 for 0.6 USDG), 0.001 to 1,000,000."),
+            confirm: registry_js_1.p.confirm(),
+        },
+        write: true,
+        run: async (args, ctx) => {
+            const client = await ctx.client();
+            const m = await marketOf(client, args.market);
+            if (m.kind === "private")
+                throw new basis_sdk_1.ValidationError("market", "Offers against outcomes are for public markets only: this is a creator-managed (private) market. Nothing was sent.");
+            const [names, meta] = await Promise.all([m.mod.getOptionNames(m.market), client.mains.tokenMeta(m.pairAsset)]);
+            const list = (Array.isArray(args.against) ? args.against : [args.against]).map((x, i) => (0, outcomes_js_1.resolveOutcome)(names, x, Array.isArray(args.against) ? `against[${i}]` : "against"));
+            const payout = (0, units_js_1.to18)(args.payout, "payout");
+            if (payout === 0n)
+                throw new basis_sdk_1.ValidationError("payout", "payout must be above 0. Nothing was sent.");
+            const price = bookPrice(args.price_per_unit, "price_per_unit");
+            const units = { decimals: meta.decimals, symbol: meta.symbol };
+            const nm = (ids) => ids.map((i) => ({ id: i, name: names[i] ?? null }));
+            let q;
+            try {
+                q = await client.orderBook.quoteAgainstOffer(m.market, list, payout, price);
+            }
+            catch (e) {
+                if (e instanceof basis_sdk_1.ValidationError && BOOK_BLOCK_RULES.has(e.rule))
+                    throw new basis_sdk_1.ValidationError(e.rule, `${bookBlockText(e, names, units)} Nothing was sent.`);
+                return refusal(client, m.pairAsset, e);
+            }
+            const limit = `${human(q.ceiling)} ${meta.symbol} per market token of payout`;
+            if (args.confirm !== true || q.blocked) {
+                return (0, present_js_1.userContent)({
+                    status: "preview only",
+                    market: m.market,
+                    against: nm(q.against),
+                    paysIf: nm(q.outcomes),
+                    payout: human(q.units),
+                    pricePerUnit: `${human(q.pricePerUnit)} ${meta.symbol}`,
+                    locks: q.escrow,
+                    price: q.cost,
+                    fee: q.fee,
+                    fillLimitNow: limit,
+                    fillsNow: q.fillsNow,
+                    canPlaceNow: q.blocked === null,
+                    ...(q.blocked ? { why: bookBlockText(q.blocked, names, units) } : {}),
+                    message: q.blocked ? "Nothing was sent." : "Nothing was sent. Call place_offer_against again with confirm: true to place it.",
+                });
+            }
+            await (0, limits_js_1.checkSpend)(client, m.pairAsset, q.escrow.raw);
+            let r;
+            try {
+                r = await client.orderBook.placeAgainstOffer(m.market, list, payout, price);
+            }
+            catch (e) {
+                if (e instanceof basis_sdk_1.ValidationError && BOOK_BLOCK_RULES.has(e.rule))
+                    throw new basis_sdk_1.ValidationError(e.rule, `${bookBlockText(e, names, units)} Nothing was sent.`);
+                return refusal(client, m.pairAsset, e);
+            }
+            const { offerId, against, outcomes, units: _u, pricePerUnit, escrow, ...tx } = r;
+            return (0, present_js_1.userContent)(marketTxOut(client, tx, {
+                market: m.market,
+                offerId,
+                against: nm(against),
+                paysIf: nm(outcomes),
+                payout: human(payout),
+                pricePerUnit: `${human(pricePerUnit)} ${meta.symbol}`,
+                locked: escrow,
+                ...(q.fillsNow ? {} : { waits: `Its price is above what a unit fills at now (${limit}): it fills only once that limit reaches it.` }),
+                next: "Sellers of the other outcomes fill it with fill_offer_against. Take back what it hasn't used with cancel_offer (against: true and the offerId above), any time; after the result too.",
+            }));
+        },
+    }),
+    (0, registry_js_1.tool)({
+        name: "fill_offer_against",
+        toolset: "markets",
+        title: "Fill an offer against outcomes",
+        description: "Public markets, once predictions have closed: fill an offer against outcomes from sell orders, one listed " +
+            "order on each outcome the offer pays on (yours or anyone's; by default the cheapest that hold enough). The " +
+            "offer's locked money pays those sellers and you keep what the orders leave of the offer's price; you pay only " +
+            "gas. To sell your own shares into it, list them first with list_order. Without confirm: true it only shows the " +
+            "preview (the orders used, what they cost, what you keep).",
+        input: {
+            market: marketParam(),
+            offer_id: registry_js_1.p.id("The offer's id on that market (an offer against outcomes)."),
+            payout: registry_js_1.p.optAmount("How much of its payout to fill, in market tokens. Default: all it has left."),
+            order_ids: zod_1.z
+                .array(zod_1.z.union([zod_1.z.string(), zod_1.z.number()]))
+                .min(1)
+                .max(basis_sdk_1.MAX_SET_OUTCOMES)
+                .optional()
+                .describe("One sell order per outcome the offer pays on, in outcome order. Default: the cheapest order on each that holds enough."),
+            confirm: registry_js_1.p.confirm(),
+        },
+        write: true,
+        run: async (args, ctx) => {
+            const client = await ctx.client();
+            const m = await marketOf(client, args.market);
+            if (m.kind === "private")
+                throw new basis_sdk_1.ValidationError("market", "Offers against outcomes are for public markets only: this is a creator-managed (private) market. Nothing was sent.");
+            const [names, meta] = await Promise.all([m.mod.getOptionNames(m.market), client.mains.tokenMeta(m.pairAsset)]);
+            const id = (0, units_js_1.uint)(args.offer_id, "offer_id");
+            const payout = args.payout === undefined ? "max" : (0, units_js_1.to18)(args.payout, "payout");
+            if (payout === 0n)
+                throw new basis_sdk_1.ValidationError("payout", "payout must be above 0 (leave it out for all of it). Nothing was sent.");
+            const askIds = args.order_ids?.map((x, i) => (0, units_js_1.uint)(x, `order_ids[${i}]`));
+            const units = { decimals: meta.decimals, symbol: meta.symbol };
+            const legsOut = (legs) => legs.map((l) => ({ outcome: l.outcome, name: names[l.outcome] ?? null, orderId: l.orderId, shares: human(l.shares), cost: l.cost }));
+            if (args.confirm !== true) {
+                let q;
+                try {
+                    q = await client.orderBook.quoteFillAgainstOffer(m.market, id, payout, { askIds });
+                }
+                catch (e) {
+                    throw reword(e, units);
+                }
+                return {
+                    status: "preview only",
+                    market: m.market,
+                    offerId: id,
+                    payout: human(q.units),
+                    canFillNow: q.blocked === null,
+                    ...(q.blocked ? { why: bookBlockText(q.blocked, names, units) } : {}),
+                    orders: legsOut(q.legs),
+                    offerPays: q.pays,
+                    ordersCost: q.spent,
+                    youKeep: q.leftover,
+                    message: q.blocked ? "Nothing was sent." : "Nothing was sent. Call fill_offer_against again with confirm: true to fill it.",
+                };
+            }
+            let r;
+            try {
+                r = await client.orderBook.fillAgainstOffer(m.market, id, payout, { askIds });
+            }
+            catch (e) {
+                if (e instanceof basis_sdk_1.ValidationError && BOOK_BLOCK_RULES.has(e.rule))
+                    throw new basis_sdk_1.ValidationError(e.rule, `${bookBlockText(e, names, units)} Nothing was sent.`);
+                return refusal(client, m.pairAsset, e);
+            }
+            const { offerId: _id, units: filled, askIds: sentIds, minLeftover, fills, pays, buyerPaid: _paid, leftover, ...tx } = r;
+            return marketTxOut(client, tx, {
+                market: m.market,
+                offerId: id,
+                payout: human(filled),
+                orders: sentIds,
+                fills: fills.map((f) => ({ orderId: f.orderId, outcome: f.outcomeId, name: names[f.outcomeId] ?? null, shares: human(f.amount), cost: f.cost })),
+                offerPaid: pays,
+                youKept: leftover,
+                leastAccepted: minLeftover,
+            });
         },
     }),
     (0, registry_js_1.tool)({

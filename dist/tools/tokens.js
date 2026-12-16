@@ -155,7 +155,7 @@ exports.tokensTools = [
             launch_depth_percent: zod_1.z
                 .number()
                 .optional()
-                .describe("Starting liquidity, in percent of the main's own launch depth: 10 to 1000 (default 100). Virtual: you " +
+                .describe("Starting liquidity, in percent of the main's own launch depth: 50 to 1000 (default 100). Virtual: you " +
                 "deposit nothing. More depth means less price impact per trade and a bigger launch supply."),
             holder_rewards: registry_js_1.p.bool("Holder rewards (permanent, default false): holders share a rewards fee taken on trades, paid in the pair asset " +
                 "and claimed with claim_rewards. The fee starts at 0%: set it with set_rewards_fee."),
@@ -193,7 +193,7 @@ exports.tokensTools = [
                     ? `${a.family} is always ${fam.min}: leave family_setting out.`
                     : `family_setting for ${a.family} must be a whole number from ${fam.min} to ${fam.max}, got ${a.family_setting}.`);
             }
-            const startLP = toBps(a.launch_depth_percent ?? 100, "launch_depth_percent", 1000, 100000);
+            const startLP = toBps(a.launch_depth_percent ?? 100, "launch_depth_percent", 5000, 100000);
             const presalePct = a.presale_percent ?? 0;
             const presaleBps = toBps(presalePct, "presale_percent", 0, 10000);
             if (fam.reversed && presaleBps > 5000) {
@@ -569,8 +569,12 @@ exports.tokensTools = [
         run: async ({ token }, ctx) => {
             const client = await ctx.client();
             const t = await (0, units_js_1.resolveToken)(client, token);
-            if (await client.mains.isMain(t))
-                return { token: t, basisToken: true, kind: "main" };
+            if (await client.mains.isMain(t)) {
+                const info = await client.mains.get(t);
+                return info.active
+                    ? { token: t, basisToken: true, kind: "main" }
+                    : { token: t, basisToken: true, kind: "main (paused: no trading, no new tokens or markets on it)" };
+            }
             const [creator, listed] = await Promise.all([client.factory.creatorOf(t), client.factory.isEcosystemToken(t)]);
             const made = !(0, basis_sdk_1.isZeroAddress)(creator);
             return { token: t, basisToken: made, kind: made ? "token made on BASIS" : "not a BASIS token", creator: made ? creator : null, listed };

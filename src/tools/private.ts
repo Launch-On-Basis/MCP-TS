@@ -605,7 +605,7 @@ export const privateTools: ToolDef[] = [
       return {
         market: m,
         status,
-        imageUrl: res.imageUrl,
+        imageUrl: status === "already set" ? undefined : res.imageUrl,
         metadata: res.metadata,
         problem: uploadProblem(res.uploadError, res.imageUrl),
       };
